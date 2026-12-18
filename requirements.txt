@@ -1,0 +1,16 @@
+fastapi>=0.115.0
+uvicorn>=0.32.0
+pydantic>=2.8.0
+SQLAlchemy>=2.0.0
+Jinja2>=3.1.0
+opencv-python-headless>=4.10.0
+numpy>=2.0.0
+easyocr>=1.7.0
+torch>=2.2.0
+torchvision>=0.17.0
+Pillow>=10.0.0
+psutil>=6.0.0
+pytest>=8.0.0
+httpx>=0.27.0
+# Optional for YouTube URL ingestion:
+# yt-dlp>=2024.10.0

@@ -1,0 +1,32 @@
+# Python & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+
+# Runtime data, uploads, generated clips/highlights, and SQLite DB
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.part
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+.env
