@@ -8,8 +8,34 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
-from app.models import ExtractedClip, HighlightCategory, HighlightReel
+from app.models import CricketEvent, EventType, ExtractedClip, HighlightCategory, HighlightReel
 from app.video.clipper import slugify_name
+
+
+def _is_highlight_clip(clip: ExtractedClip, events_by_id: dict[str, CricketEvent]) -> bool:
+    ev = events_by_id.get(clip.event_id)
+    if ev is not None:
+        from app.events.detector import is_broadcast_highlight_event
+
+        return is_broadcast_highlight_event(ev, clip.role)
+    if clip.role == HighlightCategory.BOWLER:
+        return clip.event_type in (
+            EventType.PLAYER_ENTRY,
+            EventType.WICKET,
+            EventType.RUN_OUT,
+            EventType.MAIDEN_OVER,
+            EventType.MILESTONE,
+        )
+    return clip.event_type in (
+        EventType.PLAYER_ENTRY,
+        EventType.FOUR,
+        EventType.SIX,
+        EventType.HALF_CENTURY,
+        EventType.CENTURY,
+        EventType.MILESTONE,
+        EventType.WICKET,
+        EventType.RUN_OUT,
+    )
 
 
 class HighlightStitcher:
@@ -21,6 +47,8 @@ class HighlightStitcher:
         output_dir: Path,
         has_audio: bool = False,
         progress_cb: Optional[Callable[[float, str], None]] = None,
+        generate_both_reels: bool = False,
+        events: Optional[Sequence[CricketEvent]] = None,
     ) -> list[HighlightReel]:
         output_dir.mkdir(parents=True, exist_ok=True)
         grouped: dict[tuple[str, HighlightCategory], list[ExtractedClip]] = defaultdict(list)
@@ -30,24 +58,64 @@ class HighlightStitcher:
         if not grouped:
             return []
 
+        events_by_id = {e.event_id: e for e in (events or [])}
         reels: list[HighlightReel] = []
-        total = len(grouped)
-        for idx, ((player_id, role), group_clips) in enumerate(grouped.items(), start=1):
-            ordered = sorted(group_clips, key=lambda c: (c.start_ts, c.end_ts))
+        total = len(grouped) * (2 if generate_both_reels else 1)
+        done = 0
+        for (player_id, role), group_clips in grouped.items():
+            ordered = sorted(group_clips, key=lambda c: (c.journey_order, c.start_ts, c.end_ts))
             player_name = ordered[0].player_name
-            reel = self._stitch_player_reel(
-                player_id=player_id,
-                player_name=player_name,
-                role=role,
-                clips=ordered,
-                output_dir=output_dir,
-                has_audio=has_audio,
-            )
-            reels.append(reel)
-            if progress_cb:
-                progress_cb(idx / total, f"Stitched highlight reel for {player_name} ({role.value})")
+            if generate_both_reels:
+                # 1. Complete Events reel (ALL balls: entry, 0s, 1s, 2s, 3s, 4s, 6s, wides, no-balls, byes, milestones, out)
+                all_reel = self._stitch_player_reel(
+                    player_id=player_id,
+                    player_name=player_name,
+                    role=role,
+                    clips=ordered,
+                    output_dir=output_dir,
+                    has_audio=has_audio,
+                    reel_kind="all_events",
+                    title=f"{player_name} — Complete Events (All Balls)",
+                )
+                reels.append(all_reel)
+                done += 1
+                if progress_cb:
+                    progress_cb(done / total, f"Stitched All-Events video for {player_name}")
 
-        reels.sort(key=lambda r: (r.player_name, r.role.value))
+                # 2. Highlights-Only reel (curated broadcast highlights: entry, 4s, 6s, 50/100/150/200, wickets, maidens, dismissal)
+                hl_clips = [c for c in ordered if _is_highlight_clip(c, events_by_id)]
+                if hl_clips:
+                    hl_reel = self._stitch_player_reel(
+                        player_id=player_id,
+                        player_name=player_name,
+                        role=role,
+                        clips=hl_clips,
+                        output_dir=output_dir,
+                        has_audio=has_audio,
+                        reel_kind="highlights_only",
+                        title=f"{player_name} — Highlights Only",
+                    )
+                    reels.append(hl_reel)
+                done += 1
+                if progress_cb:
+                    progress_cb(done / total, f"Stitched Highlights-Only video for {player_name}")
+            else:
+                reel = self._stitch_player_reel(
+                    player_id=player_id,
+                    player_name=player_name,
+                    role=role,
+                    clips=ordered,
+                    output_dir=output_dir,
+                    has_audio=has_audio,
+                    reel_kind="highlights_only",
+                    title=f"{player_name} — {role.value.title()} Highlights",
+                )
+                reels.append(reel)
+                done += 1
+                if progress_cb:
+                    progress_cb(done / total, f"Stitched highlight reel for {player_name} ({role.value})")
+
+        reels.sort(key=lambda r: (r.player_name, r.role.value, 0 if r.reel_kind == "highlights_only" else 1))
         return reels
 
     def _stitch_player_reel(
@@ -58,11 +126,14 @@ class HighlightStitcher:
         clips: Sequence[ExtractedClip],
         output_dir: Path,
         has_audio: bool,
+        reel_kind: str = "highlights_only",
+        title: str = "",
     ) -> HighlightReel:
         reel_id = f"hl_{uuid.uuid4().hex[:10]}"
         safe_name = slugify_name(player_name)
         role_label = "Batter" if role == HighlightCategory.BATTER else "Bowler"
-        out_path = output_dir / f"{safe_name}_{role_label}_Highlights.mp4"
+        suffix = "All_Events" if reel_kind == "all_events" else "Highlights"
+        out_path = output_dir / f"{safe_name}_{role_label}_{suffix}.mp4"
 
         if len(clips) == 1:
             # Single clip: fast stream copy into final highlight file
@@ -124,6 +195,8 @@ class HighlightStitcher:
             player_id=player_id,
             player_name=player_name,
             role=role,
+            reel_kind=reel_kind,
+            title=title or f"{player_name} — {role_label} {suffix.replace('_', ' ')}",
             clip_count=len(clips),
             total_duration_sec=total_dur,
             file_path=str(out_path.resolve()),

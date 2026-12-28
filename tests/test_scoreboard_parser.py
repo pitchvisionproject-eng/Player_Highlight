@@ -115,3 +115,114 @@ def test_bowler_merged_overs_and_canonical_name_promotion() -> None:
     assert b2.canonical_name == "CHAPMAN"
     # 1-frame phantom 2-char zero-stat reading is pruned
     assert [p.canonical_name for p in reg.get_all()] == ["CHAPMAN"]
+
+
+def test_parse_stacked_player_cards_and_ignore_partnership() -> None:
+    from app.scoreboard.ocr_engine import OCRToken
+
+    parser = ScoreboardParser()
+    tokens = [
+        OCRToken("KL RAHUL", 0.96, 120, 380, 260, 405),
+        OCRToken("N. REDDY", 0.95, 420, 380, 560, 405),
+        OCRToken("A FERNANDO", 0.94, 720, 380, 860, 405),
+        OCRToken("27 (22)", 0.94, 150, 420, 240, 450),
+        OCRToken("13 (13)", 0.94, 450, 420, 540, 450),
+        OCRToken("1-65 (8.4)", 0.93, 735, 420, 845, 450),
+        OCRToken("4s:1 6s:1 SR:122.73", 0.90, 60, 460, 270, 480),
+        OCRToken("4s:0 6s:0 SR:100.00", 0.90, 360, 460, 570, 480),
+        OCRToken("Econ:7.50", 0.90, 710, 460, 830, 480),
+        OCRToken("'SHIP 27(23)", 0.90, 60, 120, 190, 145),
+    ]
+    reading = parser.parse(tokens, timestamp_sec=10.0)
+    assert [(b.name, b.runs, b.balls, b.fours, b.sixes) for b in reading.batters] == [
+        ("KL RAHUL", 27, 22, 1, 1),
+        ("N. REDDY", 13, 13, 0, 0),
+    ]
+    assert reading.bowler is not None
+    assert reading.bowler.name == "A FERNANDO"
+    assert reading.bowler.wickets == 1
+    assert reading.bowler.runs_conceded == 65
+    assert reading.bowler.overs == 8.4
+
+
+def test_incremental_ocr_session_reuses_unchanged_boxes_and_falls_back() -> None:
+    import numpy as np
+    from app.scoreboard.ocr_engine import IncrementalOCRSession, OCRToken
+
+    class StubIncrementalEngine:
+        def __init__(self) -> None:
+            self.full_calls = 0
+            self.box_calls = 0
+
+        def read_tokens(self, crop_bgr):
+            self.full_calls += 1
+            return [
+                OCRToken("KOHLI", 0.95, 10, 10, 80, 35),
+                OCRToken("45 (32)", 0.95, 100, 10, 180, 35),
+            ]
+
+        def recognize_boxes(self, crop_bgr, boxes):
+            self.box_calls += 1
+            return [OCRToken("49 (33)", 0.92, bx1, by1, bx2, by2) for (bx1, by1, bx2, by2) in boxes]
+
+    eng = StubIncrementalEngine()
+    sess = IncrementalOCRSession(eng)
+    crop1 = np.zeros((50, 220, 3), dtype=np.uint8)
+    t1 = sess.read(crop1)
+    assert eng.full_calls == 1
+    assert len(t1) == 2
+
+    # Mutate only the right-side score box
+    crop2 = crop1.copy()
+    crop2[10:35, 100:180] = 255
+    t2 = sess.read(crop2)
+    assert eng.full_calls == 1
+    assert eng.box_calls == 1
+    assert [t.text for t in t2] == ["KOHLI", "49 (33)"]
+
+
+def test_nvplay_milestone_not_out_trailing_dot_and_dotless_bowler_overs() -> None:
+    from app.scoreboard.parser import BatterStats, PlayerRegistry, ScoreboardParser
+    from app.scoreboard.ocr_engine import OCRToken
+
+    parser = ScoreboardParser()
+    # 1. Milestone banner "MAHESHRAM not out 51 42" + "4s 9 6s 0"
+    tokens_banner = [
+        OCRToken("95/4", 0.97, 148, 15, 210, 45),
+        OCRToken("MAHESHRAM", 0.95, 297, 19, 430, 45),
+        OCRToken("not out", 0.90, 435, 28, 490, 45),
+        OCRToken("51 42", 0.94, 491, 19, 560, 45),
+        OCRToken("17.3", 0.97, 155, 63, 210, 88),
+        OCRToken("4s 9", 0.98, 716, 59, 770, 88),
+        OCRToken("6s 0", 0.66, 884, 59, 930, 88),
+    ]
+    rd_banner = parser.parse(tokens_banner, 23205.0)
+    assert len(rd_banner.batters) == 1
+    assert rd_banner.batters[0].name == "MAHESHRAM"
+    assert rd_banner.batters[0].fours == 9
+    assert rd_banner.batters[0].sixes == 0
+
+    # 2. Trailing dot on merged runs+balls ("7155.") + dotless bowler ("POWLES 1-3652")
+    tokens_dot = [
+        OCRToken("121/5", 0.90, 147, 14, 215, 44),
+        OCRToken("MAHESHRAM", 0.98, 295, 17, 430, 44),
+        OCRToken("7155.", 0.80, 446, 19, 510, 44),
+        OCRToken("POWLES 1-3652", 0.99, 903, 14, 1080, 44),
+        OCRToken("23.5", 0.99, 154, 63, 210, 88),
+    ]
+    rd_dot = parser.parse(tokens_dot, 24292.0)
+    assert rd_dot.batters[0].name == "MAHESHRAM"
+    assert rd_dot.batters[0].runs == 71
+    assert rd_dot.batters[0].balls == 55
+    assert rd_dot.bowler is not None
+    assert rd_dot.bowler.name == "POWLES"
+    assert rd_dot.bowler.wickets == 1
+    assert rd_dot.bowler.runs_conceded == 36
+    assert rd_dot.bowler.overs == 5.2
+
+    # 3. Clipped first-name OCR ("JOE LOWE" vs "OE LOWE" / "DE LOWE") merges, impossible >10 wickets rejected
+    reg = PlayerRegistry()
+    p1 = reg.register_or_update_batter(BatterStats(name="JOE LOWE", runs=11, balls=32), 100.0)
+    p2 = reg.register_or_update_batter(BatterStats(name="OE LOWE", runs=11, balls=32), 110.0)
+    assert p1.player_id == p2.player_id
+    assert parser.parse([OCRToken("CHAPMAN 22-40 3.4", 0.9, 10, 10, 200, 35)], 120.0).bowler is None

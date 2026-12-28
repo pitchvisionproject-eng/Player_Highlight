@@ -31,20 +31,23 @@ def is_supported_youtube_url(url: str) -> bool:
 
 
 def build_yt_dlp_command(url: str, output_tpl: str, yt_dlp_bin: str = "yt-dlp") -> list[str]:
-    """Build an optimized yt-dlp command preferring 720p H.264 MP4 with JS runtime & progress."""
+    """Build a resilient yt-dlp command preferring 720p<=30fps H.264 MP4 with IPv4, JS runtime & progress."""
     cmd = [
         yt_dlp_bin,
         "--no-playlist",
         "--newline",
         "--progress",
+        "--force-ipv4",
         "--concurrent-fragments",
-        "4",
+        "2",
         "--retries",
-        "3",
+        "10",
         "--fragment-retries",
-        "5",
+        "15",
+        "--retry-sleep",
+        "2",
         "--socket-timeout",
-        "20",
+        "25",
     ]
     node_bin = shutil.which("node")
     if node_bin:
@@ -55,7 +58,12 @@ def build_yt_dlp_command(url: str, output_tpl: str, yt_dlp_bin: str = "yt-dlp") 
     cmd.extend(
         [
             "-f",
-            "bv*[height<=720][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b",
+            (
+                "bv*[height<=720][fps<=30][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
+                "bv*[height<=720][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
+                "bv*[height<=720][ext=mp4]+ba[ext=m4a]/"
+                "b[height<=720][ext=mp4]/b"
+            ),
             "--merge-output-format",
             "mp4",
             "-o",
@@ -71,6 +79,7 @@ def download_youtube_video(
     dest_dir: Path,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    proc_cb: Optional[Callable[[subprocess.Popen], None]] = None,
 ) -> Path:
     """Download a YouTube cricket match video using yt-dlp with live progress updates."""
     if not is_supported_youtube_url(url):
@@ -98,6 +107,8 @@ def download_youtube_video(
         bufsize=1,
         errors="replace",
     )
+    if proc_cb:
+        proc_cb(proc)
 
     tail_lines: list[str] = []
     last_reported = -1.0

@@ -31,6 +31,7 @@ class JobStage(str, Enum):
     DETECTING_SCOREBOARD = "detecting_scoreboard"
     ANALYZING_SEGMENTS = "analyzing_segments"
     DETECTING_EVENTS = "detecting_events"
+    AWAITING_REVIEW = "awaiting_review"
     CLIPPING = "clipping"
     STITCHING = "stitching"
     COMPLETED = "completed"
@@ -39,8 +40,11 @@ class JobStage(str, Enum):
 
 
 class EventType(str, Enum):
+    PLAYER_ENTRY = "player_entry"
     FOUR = "four"
     SIX = "six"
+    HALF_CENTURY = "half_century"
+    CENTURY = "century"
     RUNS = "runs"
     BALL_FACED = "ball_faced"
     WICKET = "wicket"
@@ -121,6 +125,7 @@ class ScoreboardReading(BaseModel):
     overs_balls: Optional[int] = None
     batters: list[BatterStats] = Field(default_factory=list)
     bowler: Optional[BowlerStats] = None
+    dismissal_text: Optional[str] = None
     raw_text: str = ""
     confidence: float = 0.0
 
@@ -141,7 +146,12 @@ class PlayerRecord(BaseModel):
     latest_wickets: int = 0
     latest_maidens: int = 0
     first_seen_sec: float = 0.0
+    first_batter_seen_sec: Optional[float] = None
+    first_bowler_seen_sec: Optional[float] = None
     last_seen_sec: float = 0.0
+    is_dismissed: bool = False
+    dismissed_at_sec: Optional[float] = None
+    dismissal_type: Optional[str] = None
     confidence: float = 0.0
 
 
@@ -159,6 +169,15 @@ class CricketEvent(BaseModel):
     scoreboard_change_ts: float
     delivery_start_ts: float
     delivery_end_ts: float
+    action_anchor_ts: Optional[float] = None
+    pre_event_sec: Optional[float] = None
+    post_event_sec: Optional[float] = None
+    over_number: Optional[int] = None
+    over_ball: Optional[str] = None
+    event_subtype: Optional[str] = None
+    dismissal_type: Optional[str] = None
+    label: str = ""
+    milestone_tags: list[str] = Field(default_factory=list)
     runs_delta: int = 0
     balls_delta: int = 0
     wickets_delta: int = 0
@@ -178,10 +197,14 @@ class ExtractedClip(BaseModel):
     player_name: str
     role: HighlightCategory
     event_type: EventType
+    label: str = ""
+    over_number: Optional[int] = None
+    over_ball: Optional[str] = None
     start_ts: float
     end_ts: float
     duration_sec: float
     file_path: str
+    journey_order: int = 1  # 0 = player entry (start), 1 = chronological event/milestone, 2 = wicket/dismissal (end)
     confidence: float = 0.0
     needs_review: bool = False
 
@@ -191,6 +214,8 @@ class HighlightReel(BaseModel):
     player_id: str
     player_name: str
     role: HighlightCategory
+    reel_kind: str = "highlights_only"  # all_events | highlights_only
+    title: str = ""
     clip_count: int
     total_duration_sec: float
     file_path: str
@@ -238,9 +263,25 @@ class HighlightJob(BaseModel):
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
     stage: JobStage = JobStage.QUEUED
-    highlight_category: HighlightCategory = HighlightCategory.BOTH
-    highlight_event_mode: HighlightEventMode = HighlightEventMode.KEY_HIGHLIGHTS
+    highlight_category: HighlightCategory = HighlightCategory.BATTER
+    highlight_event_mode: HighlightEventMode = HighlightEventMode.ALL_SCORING
     selected_player_ids: list[str] = Field(default_factory=list)
+    requested_player_name: Optional[str] = None
+    target_role: Optional[HighlightCategory] = None
+    target_player_id: Optional[str] = None
+    target_player_found: bool = False
+    stop_when_out: bool = True
+    burn_labels: bool = True
+    generate_both_reels: bool = True
+    tracking_started_ts: Optional[float] = None
+    tracking_stopped_ts: Optional[float] = None
+    stop_reason: Optional[str] = None
+    dismissal_type: Optional[str] = None
+    skipped_video_sec: float = 0.0
+    active_spell_count: int = 0
+    selected_event_types: list[EventType] = Field(default_factory=list)
+    selected_event_ids: list[str] = Field(default_factory=list)
+    include_player_journey: bool = True
     source_type: str = "upload"  # upload | youtube | local
     source_url: Optional[str] = None
     video: Optional[VideoMetadata] = None

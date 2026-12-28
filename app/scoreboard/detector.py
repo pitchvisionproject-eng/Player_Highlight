@@ -17,9 +17,10 @@ _SCORE_RE = re.compile(r"\b\d{1,3}\s*[/\-]\s*\d{1,2}\b")
 _OVERS_RE = re.compile(r"\b(?:ov(?:ers?)?|o)\s*[:.]?\s*\d{1,2}(?:\.[0-5])?\b|\b\d{1,2}\.[0-5]\b", re.I)
 _BALLS_PAREN_RE = re.compile(r"\b\d{1,3}\s*\(\s*\d{1,3}\s*\)")
 _CRICKET_WORDS_RE = re.compile(
-    r"\b(?:ov|overs?|crr|rrr|rr|target|vs|bat|bowl|wickets?|runs?|extras?|ind|aus|eng|pak|nz|sa|sl|wi|ban|afg|csk|mi|rcb|kkr|rr|dc|pbks|srh|gt|lsg)\b",
+    r"\b(?:ov|overs?|crr|rrr|rr|target|vs|bat|batter|bowl|bowler|wickets?|runs?|extras?|econ|sr|4s|6s|ind|aus|eng|pak|nz|sa|sl|wi|ban|afg|csk|mi|rcb|kkr|rr|dc|pbks|srh|gt|lsg)\b",
     re.I,
 )
+_BOWLER_WR_RE = re.compile(r"(?<![0-9])\d{1,2}\s*-\s*\d{1,3}\b")
 _PROMO_WORDS_RE = re.compile(
     r"\b(?:subscribe|sponsor|sponsored|download|offer|sale|advertisement|promo|watch\s+live|app\s+store)\b",
     re.I,
@@ -72,17 +73,20 @@ def classify_position_label(x: int, y: int, w: int, h: int, frame_w: int, frame_
     return pos, orientation
 
 
-def score_cricket_tokens(tokens: Sequence[OCRToken]) -> tuple[float, dict[str, int]]:
+def score_cricket_tokens(tokens: Sequence[OCRToken]) -> tuple[float, dict[str, float]]:
     """Score OCR tokens for cricket scoreboard likelihood vs generic banners/ads."""
     if not tokens:
-        return 0.0, {"score_matches": 0, "overs_matches": 0, "digits": 0, "words": 0}
+        return 0.0, {"score_matches": 0, "overs_matches": 0, "digits": 0, "words": 0, "player_signals": 0, "raw_score": 0.0}
 
     joined = " ".join(t.text for t in tokens)
     avg_conf = sum(t.confidence for t in tokens) / len(tokens)
 
     score_matches = len(_SCORE_RE.findall(joined))
     overs_matches = len(_OVERS_RE.findall(joined))
-    balls_paren_matches = len(_BALLS_PAREN_RE.findall(joined))
+    # Exclude partnership labels like P'SHIP 27(23) / 'SHIP 27(23) from player-stats signal count
+    joined_no_pship = re.sub(r"(?:\bP['’]?|['’])?SHIP\s*\d+\s*\(\s*\d+\s*\)", "", joined, flags=re.I)
+    balls_paren_matches = len(_BALLS_PAREN_RE.findall(joined_no_pship))
+    bowler_wr_matches = len(_BOWLER_WR_RE.findall(joined))
     cricket_words = len(_CRICKET_WORDS_RE.findall(joined))
     promo_words = len(_PROMO_WORDS_RE.findall(joined))
 
@@ -91,25 +95,30 @@ def score_cricket_tokens(tokens: Sequence[OCRToken]) -> tuple[float, dict[str, i
     star_markers = sum(1 for t in tokens if "*" in t.text or ">" in t.text)
 
     score = 0.0
-    score += min(score_matches, 2) * 0.34
-    score += min(overs_matches, 2) * 0.18
-    score += min(balls_paren_matches, 2) * 0.16
+    score += min(score_matches, 2) * 0.24
+    score += min(overs_matches, 2) * 0.14
+    score += min(balls_paren_matches, 3) * 0.22
+    score += min(bowler_wr_matches, 2) * 0.18
     score += min(cricket_words, 4) * 0.08
     score += min(digit_tokens, 6) * 0.045
     score += min(alpha_tokens, 5) * 0.045
     score += min(star_markers, 2) * 0.05
-    score += avg_conf * 0.16
+    score += avg_conf * 0.15
     score -= promo_words * 0.30
 
     # Require both letters (names/teams) and numbers (scores/overs) for strong confidence
     if digit_tokens == 0 or alpha_tokens == 0:
         score *= 0.45
 
-    return max(0.0, min(1.0, score)), {
+    player_signals = balls_paren_matches + bowler_wr_matches
+    clamped = max(0.0, min(1.0, score))
+    return clamped, {
         "score_matches": score_matches,
         "overs_matches": overs_matches,
         "digits": digit_tokens,
         "words": alpha_tokens,
+        "player_signals": player_signals,
+        "raw_score": max(0.0, score),
     }
 
 
@@ -150,7 +159,7 @@ def _merge_horizontal_bands(
         return boxes
     merged = list(boxes)
     changed = True
-    max_gap = max(40, int(frame_w * 0.16))
+    max_gap = max(40, int(frame_w * 0.22))
     while changed:
         changed = False
         next_list: list[tuple[int, int, int, int, float]] = []
@@ -326,64 +335,95 @@ class DynamicScoreboardDetector:
         self.ocr_engine = ocr_engine
         self.config = config or ScoreboardDetectionConfig()
 
-    def detect(self, frames: Sequence[np.ndarray]) -> DetectionResult:
+    def detect(
+        self,
+        frames: Sequence[np.ndarray],
+        cancel_event=None,
+    ) -> DetectionResult:
         """Analyze frames to dynamically locate the scoreboard ROI."""
         valid_frames = [f for f in frames if f is not None and f.size > 0]
         if not valid_frames:
             return DetectionResult(bbox=None, tokens=[], confidence=0.0, candidates_evaluated=0)
 
-        ref_frame = valid_frames[len(valid_frames) // 2]
-        frame_h, frame_w = ref_frame.shape[:2]
-
         candidates = propose_candidate_regions(
             valid_frames,
             padding=self.config.candidate_padding_px,
-            max_candidates=10,
+            max_candidates=6,
         )
 
-        # Evaluate candidates with OCR and pick the one containing real cricket scoreboard info
-        best_bbox: Optional[BoundingBox] = None
-        best_tokens: list[OCRToken] = []
-        best_total_score = 0.0
+        # Try middle probe frame first; if that frame is a replay/transition without a scoreboard,
+        # also check representative early/late probe frames before giving up.
+        probe_indices = [len(valid_frames) // 2]
+        if len(valid_frames) > 1:
+            for alt_idx in (0, len(valid_frames) - 1):
+                if alt_idx not in probe_indices:
+                    probe_indices.append(alt_idx)
+
         evaluated = 0
+        for p_idx in probe_indices:
+            if cancel_event and cancel_event.is_set():
+                return DetectionResult(bbox=None, tokens=[], confidence=0.0, candidates_evaluated=evaluated)
+            ref_frame = valid_frames[p_idx]
+            frame_h, frame_w = ref_frame.shape[:2]
 
-        for x, y, w, h, struct_score in candidates:
-            crop = ref_frame[y : y + h, x : x + w]
-            tokens = self.ocr_engine.read_tokens(crop)
-            evaluated += 1
-            cricket_score, metrics = score_cricket_tokens(tokens)
+            best_bbox: Optional[BoundingBox] = None
+            best_tokens: list[OCRToken] = []
+            best_total_score = 0.0
+            best_rank_key: tuple[int, float] = (-1, 0.0)
 
-            # Combine cricket semantic score with structural score
-            combined = cricket_score * 0.80 + min(1.0, struct_score) * 0.20
-            # Boost clearly structured cricket scoreboards
-            if metrics["score_matches"] > 0 and metrics["words"] > 0:
-                combined = min(1.0, combined + 0.12)
-
-            if combined > best_total_score:
-                best_total_score = combined
-                best_tokens = tokens
-                pos_label, layout = classify_position_label(x, y, w, h, frame_w, frame_h)
-                best_bbox = BoundingBox(
-                    x=x,
-                    y=y,
-                    width=w,
-                    height=h,
-                    frame_width=frame_w,
-                    frame_height=frame_h,
-                    position_label=pos_label,
-                    layout_orientation=layout,
-                    confidence=round(combined, 4),
-                )
-
-        if best_bbox is not None and best_total_score >= self.config.min_confidence:
-            tight_bbox = self._tighten_vertical_excess(best_bbox, best_tokens, frame_w, frame_h)
-            return DetectionResult(
-                bbox=tight_bbox,
-                tokens=best_tokens,
-                confidence=round(best_total_score, 4),
-                candidates_evaluated=evaluated,
+            frame_candidates = candidates if p_idx == probe_indices[0] else propose_candidate_regions(
+                [ref_frame],
+                padding=self.config.candidate_padding_px,
+                max_candidates=4,
             )
 
+            for x, y, w, h, struct_score in frame_candidates:
+                if cancel_event and cancel_event.is_set():
+                    return DetectionResult(bbox=None, tokens=[], confidence=0.0, candidates_evaluated=evaluated)
+                crop = ref_frame[y : y + h, x : x + w]
+                tokens = self.ocr_engine.read_tokens(crop)
+                evaluated += 1
+                cricket_score, metrics = score_cricket_tokens(tokens)
+
+                raw_combined = metrics["raw_score"] * 0.80 + min(1.0, struct_score) * 0.20
+                if metrics["score_matches"] > 0 and metrics["words"] > 0:
+                    raw_combined += 0.12
+                combined = min(1.0, raw_combined)
+                rank_key = (1 if metrics["player_signals"] > 0 else 0, raw_combined)
+
+                if rank_key > best_rank_key and combined >= self.config.min_confidence:
+                    best_rank_key = rank_key
+                    best_total_score = combined
+                    best_tokens = tokens
+                    pos_label, layout = classify_position_label(x, y, w, h, frame_w, frame_h)
+                    best_bbox = BoundingBox(
+                        x=x,
+                        y=y,
+                        width=w,
+                        height=h,
+                        frame_width=frame_w,
+                        frame_height=frame_h,
+                        position_label=pos_label,
+                        layout_orientation=layout,
+                        confidence=round(combined, 4),
+                    )
+                    if combined >= 0.86 and metrics["player_signals"] > 0 and metrics["words"] >= 2:
+                        break
+
+            if best_bbox is not None and best_total_score >= self.config.min_confidence:
+                tight_bbox = self._tighten_vertical_excess(best_bbox, best_tokens, frame_w, frame_h)
+                return DetectionResult(
+                    bbox=tight_bbox,
+                    tokens=best_tokens,
+                    confidence=round(best_total_score, 4),
+                    candidates_evaluated=evaluated,
+                )
+
+            if len(valid_frames) == 1:
+                break
+
+        ref_frame = valid_frames[len(valid_frames) // 2]
+        frame_h, frame_w = ref_frame.shape[:2]
         # Fallback: scan dynamic grid strips only if contour proposals yielded nothing valid
         strip_boxes = self._generate_fallback_strips(frame_w, frame_h)
         for x, y, w, h in strip_boxes:

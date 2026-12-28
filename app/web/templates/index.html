@@ -3,16 +3,16 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Cricket Highlight — Scoreboard Event Studio</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <title>Cricket Player Highlight Studio</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="brand-badge">CH</div>
+      <div class="brand-badge">CP</div>
       <div>
-        <h1>Cricket Highlight</h1>
-        <p>Dynamic Scoreboard Localization &amp; Event-Driven Player Reels</p>
+        <h1>Cricket Player Highlight Studio</h1>
+        <p>Scoreboard-Driven Player Tracking &bull; Early Stop on Dismissal &bull; Pre/Post Clip Editor &amp; One-Click Combine</p>
       </div>
     </div>
     <div id="healthPill" class="health-pill">Checking runtime...</div>
@@ -20,10 +20,10 @@
 
   <main class="layout">
     <section class="panel ingest-panel">
-      <h2>1. Match Video &amp; Configuration</h2>
+      <h2>1. Match Video &amp; Target Player</h2>
 
       <div class="tabs">
-        <button class="tab active" data-source="upload">Upload File</button>
+        <button class="tab active" data-source="upload">Upload Video</button>
         <button class="tab" data-source="youtube">YouTube URL</button>
         <button class="tab" data-source="local">Local Path</button>
       </div>
@@ -31,7 +31,7 @@
       <div id="source-upload" class="source-box active">
         <label class="dropzone" for="videoFileInput">
           <input id="videoFileInput" type="file" accept="video/*" />
-          <span id="fileLabel">Choose match video (.mp4, .mkv, .mov, .avi) — streams directly to disk</span>
+          <span id="fileLabel">Choose match video (.mp4, .mkv, .mov, .avi) &mdash; streams directly to disk</span>
         </label>
         <div id="uploadProgressWrap" class="progress-wrap hidden">
           <div class="progress-label"><span>Upload</span><span id="uploadPct">0%</span></div>
@@ -49,67 +49,82 @@
         <input id="localPath" type="text" placeholder="C:\videos\match_full.mp4" />
       </div>
 
-      <div class="grid-2">
-        <div>
-          <label class="field-label">Highlight Category</label>
-          <select id="categorySelect">
-            <option value="both" selected>Both Batter &amp; Bowler Highlights</option>
-            <option value="batter">Batter Highlights Only</option>
-            <option value="bowler">Bowler Highlights Only</option>
-          </select>
-        </div>
-        <div>
-          <label class="field-label">Highlight Events</label>
-          <select id="eventModeSelect">
-            <option value="key_highlights" selected>Key Highlights (4s, 6s, Wickets, Maidens)</option>
-            <option value="all_scoring">All Scoring Shots (+1s, 2s, 3s, 4s, 6s, Wickets)</option>
-          </select>
-        </div>
-      </div>
+      <div class="target-card">
+        <label class="field-label" for="targetPlayerInput"><strong>Target Player Name *</strong></label>
+        <input id="targetPlayerInput" type="text" placeholder="e.g. Virat Kohli, V Kohli, Starc, Bumrah" required />
 
-      <div>
-        <label class="field-label">Workflow Mode</label>
-        <select id="modeSelect">
-          <option value="full" selected>Full Auto (Analyze + Clip + Stitch)</option>
-          <option value="analyze">Analyze Players &amp; Events First</option>
+        <label class="field-label"><strong>Player Role *</strong></label>
+        <div class="role-toggle" id="roleToggle">
+          <button type="button" class="role-btn active" data-role="batter">Batter</button>
+          <button type="button" class="role-btn" data-role="bowler">Bowler</button>
+        </div>
+        <select id="categorySelect" class="hidden">
+          <option value="batter" selected>Batter</option>
+          <option value="bowler">Bowler</option>
         </select>
+
+        <div class="grid-2">
+          <div>
+            <label class="field-label" for="preEventSec"><strong>Pre-Event (sec)</strong></label>
+            <input id="preEventSec" type="number" min="0.5" max="60" step="0.5" value="6" />
+          </div>
+          <div>
+            <label class="field-label" for="postEventSec"><strong>Post-Event (sec)</strong></label>
+            <input id="postEventSec" type="number" min="0.5" max="60" step="0.5" value="5" />
+          </div>
+        </div>
+
+        <label class="inline-check" id="stopWhenOutWrap">
+          <input type="checkbox" id="stopWhenOutChk" checked />
+          <span>Stop processing immediately when player is out (wicket / catch / run-out)</span>
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="burnLabelsChk" checked />
+          <span>Burn event label badge onto videos (4s, 6s, 50, Wide, Out, etc.)</span>
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="generateBothChk" checked />
+          <span>Generate <strong>both</strong> videos: <em>Highlights Only</em> + <em>All Events (incl. 0s, 1s, 2s, 3s, Wides)</em></span>
+        </label>
       </div>
 
       <details class="advanced-box">
-        <summary>Clipping &amp; Parallelism Settings</summary>
+        <summary>Advanced Speed, Sampling &amp; Parallel Worker Settings</summary>
         <div class="grid-2">
           <div>
-            <label class="field-label">Pre-Event Buffer (sec)</label>
-            <input id="preEventSec" type="number" min="1" max="30" step="0.5" value="6" />
-          </div>
-          <div>
-            <label class="field-label">Post-Event Buffer (sec)</label>
-            <input id="postEventSec" type="number" min="1" max="30" step="0.5" value="5" />
-          </div>
-          <div>
             <label class="field-label">Base Sample Interval (sec)</label>
-            <input id="sampleIntervalSec" type="number" min="0.2" max="10" step="0.1" value="1.5" />
+            <input id="sampleIntervalSec" type="number" min="0.2" max="10" step="0.1" value="3.5" />
           </div>
           <div>
-            <label class="field-label">Parallel Segment Size (sec)</label>
-            <input id="segmentDurationSec" type="number" min="15" max="1800" step="15" value="120" />
+            <label class="field-label">Chunk / Segment Size (sec)</label>
+            <input id="segmentDurationSec" type="number" min="15" max="1800" step="15" value="180" />
+          </div>
+          <div>
+            <label class="field-label">Analysis Workers (0 = Auto RAM-safe)</label>
+            <input id="analysisWorkers" type="number" min="0" max="16" step="1" value="0" />
+          </div>
+          <div>
+            <label class="field-label">Clip Workers (0 = Auto RAM-safe)</label>
+            <input id="clipWorkers" type="number" min="0" max="16" step="1" value="0" />
           </div>
         </div>
       </details>
 
       <div class="action-row">
-        <button id="startBtn" class="btn primary">Start Processing</button>
-        <button id="cancelBtn" class="btn danger hidden">Cancel Job</button>
+        <button id="startBtn" class="btn primary">Start Tracking Player Highlights</button>
+        <button id="cancelBtn" class="btn danger hidden">Cancel</button>
       </div>
       <div id="errorBanner" class="error-banner hidden"></div>
     </section>
 
     <section class="panel status-panel">
       <div class="panel-head">
-        <h2>2. Live Processing Pipeline</h2>
+        <h2>2. Scoreboard Tracking &amp; Status</h2>
         <span id="jobStageBadge" class="stage-badge">IDLE</span>
       </div>
-      <p id="statusMessage" class="muted">Upload or select a match video to start.</p>
+      <p id="statusMessage" class="muted">Enter a player name, choose Batter or Bowler, set Pre/Post timing, and upload or paste a match video URL.</p>
+
+      <div id="targetSummaryBanner" class="target-summary hidden"></div>
 
       <div class="pipeline-grid">
         <div class="metric-card">
@@ -117,19 +132,19 @@
           <div id="stUpload" class="metric-val">0%</div>
         </div>
         <div class="metric-card">
-          <div class="metric-title">Scoreboard Detection</div>
+          <div class="metric-title">Scoreboard ROI</div>
           <div id="stScoreboard" class="metric-val">pending</div>
         </div>
         <div class="metric-card">
-          <div class="metric-title">Segment Analysis</div>
+          <div class="metric-title">Video Scan</div>
           <div id="stAnalysis" class="metric-val">0%</div>
         </div>
         <div class="metric-card">
-          <div class="metric-title">Player Identification</div>
+          <div class="metric-title">Target Match</div>
           <div id="stPlayers" class="metric-val">pending</div>
         </div>
         <div class="metric-card">
-          <div class="metric-title">Event Detection</div>
+          <div class="metric-title">Labeled Events</div>
           <div id="stEvents" class="metric-val">0%</div>
         </div>
         <div class="metric-card">
@@ -137,12 +152,12 @@
           <div id="stClipping" class="metric-val">0%</div>
         </div>
         <div class="metric-card">
-          <div class="metric-title">Stitching</div>
+          <div class="metric-title">Combining</div>
           <div id="stStitching" class="metric-val">0%</div>
         </div>
         <div class="metric-card">
           <div class="metric-title">Final Status</div>
-          <div id="stFinal" class="metric-val">—</div>
+          <div id="stFinal" class="metric-val">&mdash;</div>
         </div>
       </div>
 
@@ -157,60 +172,76 @@
       <div id="benchmarkBox" class="benchmark-box hidden"></div>
     </section>
 
-    <section class="panel players-panel">
-      <div class="panel-head">
-        <h2>3. Identified Players &amp; Selection</h2>
-        <button id="regenBtn" class="btn secondary hidden">Generate Highlights for Selected</button>
-      </div>
-      <p class="muted">Select specific players or leave all selected to generate batter/bowler highlight reels.</p>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th><input id="selectAllPlayers" type="checkbox" checked /></th>
-              <th>Player</th>
-              <th>Role</th>
-              <th>Batting (R / B / 4s / 6s)</th>
-              <th>Bowling (O / R / W)</th>
-              <th>Confidence</th>
-            </tr>
-          </thead>
-          <tbody id="playersBody">
-            <tr><td colspan="6" class="muted center">No players detected yet.</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
     <section class="panel events-panel">
-      <h2>4. Detected Scoreboard Events</h2>
-      <div class="table-wrap">
+      <div class="panel-head">
+        <h2>3. Captured Clips &amp; Pre/Post Timing Editor</h2>
+        <div class="toolbar-inline">
+          <select id="overFilterSelect" class="compact-select">
+            <option value="all">All Overs</option>
+          </select>
+          <select id="labelFilterSelect" class="compact-select">
+            <option value="all">All Labels</option>
+          </select>
+          <div class="bulk-timing">
+            <span>Pre</span>
+            <input id="bulkPreSec" type="number" min="0" max="60" step="0.5" value="6" />
+            <span>Post</span>
+            <input id="bulkPostSec" type="number" min="0" max="60" step="0.5" value="5" />
+            <button id="applyBulkTimingBtn" type="button" class="btn ghost compact-btn">Apply to Visible</button>
+          </div>
+        </div>
+      </div>
+      <p class="muted">Every clip starts from when the player entered the field, includes every labeled event (dots, 1s, 2s, 3s, 4s, 6s, wides, no-balls, byes, 50, 100, wickets, maidens), and ends on dismissal. Adjust Pre/Post seconds below and click <strong>Combine All Clips</strong>.</p>
+
+      <div id="piecePreviewWrap" class="piece-preview hidden">
+        <div class="piece-preview-head">
+          <strong id="piecePreviewTitle">Clip Preview</strong>
+          <button type="button" id="closePiecePreviewBtn" class="btn-chip">Close</button>
+        </div>
+        <video id="piecePreviewVideo" controls preload="metadata"></video>
+      </div>
+
+      <div class="table-wrap events-table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Scoreboard TS</th>
-              <th>Delivery Window</th>
-              <th>Event</th>
-              <th>Player</th>
-              <th>Summary</th>
-              <th>Confidence</th>
+              <th><input id="selectAllEventsChk" type="checkbox" checked title="Select / deselect all visible clips" /></th>
+              <th>#</th>
+              <th>Over</th>
+              <th>Event Label</th>
+              <th>Score TS</th>
+              <th>Pre (s)</th>
+              <th>Post (s)</th>
+              <th>Clip Window</th>
+              <th>Details (from Scoreboard)</th>
+              <th>Conf</th>
+              <th>Preview</th>
             </tr>
           </thead>
           <tbody id="eventsBody">
-            <tr><td colspan="6" class="muted center">No events detected yet.</td></tr>
+            <tr><td colspan="11" class="muted center">No clips detected yet. Start tracking a player above.</td></tr>
           </tbody>
         </table>
+      </div>
+
+      <div class="generate-footer">
+        <div id="selectionSummary" class="muted">After processing stops, review &amp; edit Pre/Post timing here, then combine with one click.</div>
+        <button id="regenBtn" class="btn primary hidden">Combine All Clips &amp; Generate Highlight</button>
       </div>
     </section>
 
     <section class="panel highlights-panel">
-      <h2>5. Generated Player Highlight Reels</h2>
+      <h2>4. Download Videos (Highlights Only &amp; All Events)</h2>
+      <p class="muted" style="margin-top:-6px;">
+        <strong>Highlights Only:</strong> Opening/Entry, 4s, 6s, 4+ runs, Milestones (50/100/150/200), Wickets, Maidens, Dismissal.<br />
+        <strong>All Events:</strong> Every single ball &amp; event including 0s (dots), 1s, 2s, 3s, 4s, 6s, wides, no-balls, byes, leg-byes, milestones &amp; out.
+      </p>
       <div id="highlightsGrid" class="highlights-grid">
-        <p class="muted">Highlight videos will appear here once stitching finishes.</p>
+        <p class="muted">Click <strong>Combine All Clips &amp; Generate Highlight</strong> to produce both downloadable MP4 videos.</p>
       </div>
 
       <div id="playerPreviewWrap" class="player-preview hidden">
-        <h3 id="previewTitle">Preview</h3>
+        <h3 id="previewTitle">Complete Highlight Preview</h3>
         <video id="previewVideo" controls preload="metadata"></video>
       </div>
     </section>
@@ -218,12 +249,12 @@
     <section class="panel history-panel">
       <div class="panel-head">
         <h2>Recent Jobs</h2>
-        <button id="refreshJobsBtn" class="btn ghost">Refresh</button>
+        <button id="refreshJobsBtn" class="btn ghost compact-btn">Refresh</button>
       </div>
       <div id="jobsList" class="jobs-list"></div>
     </section>
   </main>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

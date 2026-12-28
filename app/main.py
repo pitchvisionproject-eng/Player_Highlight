@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -25,16 +26,32 @@ def create_app(
     config: Optional[AppConfig] = None,
 ) -> FastAPI:
     ensure_directories()
-    app = FastAPI(
-        title="Cricket Highlight — Scoreboard Event Studio",
-        version="1.0.0",
-    )
-
     repo = JobRepository(db_path=db_path)
-    app.state.job_manager = JobManager(repo=repo, config=config, ocr_engine=ocr_engine)
+    job_manager = JobManager(repo=repo, config=config, ocr_engine=ocr_engine)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            job_manager.shutdown()
+
+    app = FastAPI(
+        title="Cricket Player Highlight Studio",
+        version="2.0.0",
+        lifespan=lifespan,
+    )
+    app.state.job_manager = job_manager
 
     app.mount("/static", StaticFiles(directory=str(WEB_DIR / "static")), name="static")
     templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
+
+    @app.middleware("http")
+    async def _no_cache_ui(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-store, must-revalidate"
+        return response
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard(request: Request):

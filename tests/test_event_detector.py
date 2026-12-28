@@ -85,3 +85,55 @@ def test_detected_fours_and_sixes_sync_to_player_record_without_boundary_columns
     players = {p.canonical_name: p for p in detector.registry.get_all()}
     assert players["A RANDHAWA"].latest_fours == 1
     assert players["A RANDHAWA"].latest_sixes == 1
+
+
+def test_all_events_per_over_dots_wides_milestones_and_entry() -> None:
+    readings = [
+        # Start of over 15 (14.0): Kohli on 46, Gill on 20
+        make_reading(0.0, 140, 1, 14.0, [("KOHLI", 46, 30, 5, 1), ("GILL", 20, 15, 2, 0)], ("STARC", 3.0, 20, 0, 0)),
+        # Dot ball (14.1 -> over 15)
+        make_reading(4.0, 140, 1, 14.1, [("KOHLI", 46, 31, 5, 1), ("GILL", 20, 15, 2, 0)], ("STARC", 3.1, 20, 0, 0)),
+        # Wide: team +1, bowler runs +1, legal balls unchanged (still 14.1 / 3.1)
+        make_reading(8.0, 141, 1, 14.1, [("KOHLI", 46, 31, 5, 1), ("GILL", 20, 15, 2, 0)], ("STARC", 3.1, 21, 0, 0)),
+        # +4 by Kohli -> reaches 50 (Half-Century) at 14.2
+        make_reading(12.0, 145, 1, 14.2, [("KOHLI", 50, 32, 6, 1), ("GILL", 20, 15, 2, 0)], ("STARC", 3.2, 25, 0, 0)),
+        # Gill gets out & Pant enters 0(0) at 14.3
+        make_reading(16.0, 145, 2, 14.3, [("KOHLI", 50, 32, 6, 1), ("PANT", 0, 0, 0, 0)], ("STARC", 3.3, 25, 1, 0)),
+        # Kohli scores 99 -> jumps to 105 (Century!) in over 20
+        make_reading(20.0, 194, 2, 19.4, [("KOHLI", 99, 60, 10, 3), ("PANT", 0, 1, 0, 0)], ("STARC", 3.4, 30, 1, 0)),
+        make_reading(24.0, 200, 2, 19.5, [("KOHLI", 105, 61, 10, 4), ("PANT", 0, 1, 0, 0)], ("STARC", 3.5, 36, 1, 0)),
+    ]
+
+    events = ScoreboardEventDetector().detect_events(readings)
+    dots = [e for e in events if e.event_type == EventType.BALL_FACED]
+    assert len(dots) == 2
+    assert dots[0].primary_player_name == "KOHLI" and dots[0].over_number == 15
+    assert dots[1].primary_player_name == "PANT" and dots[1].over_number == 20
+
+    by_type = {e.event_type: e for e in events}
+    assert EventType.EXTRAS in by_type
+    assert by_type[EventType.EXTRAS].event_subtype == "wide"
+    assert by_type[EventType.HALF_CENTURY].primary_player_name == "KOHLI"
+    assert by_type[EventType.HALF_CENTURY].over_number == 15
+    assert by_type[EventType.PLAYER_ENTRY].primary_player_name == "PANT"
+    assert EventType.CENTURY in by_type
+    assert by_type[EventType.CENTURY].over_number == 20
+
+
+def test_lagged_team_score_and_wicket_dip_do_not_emit_false_extras_or_runout() -> None:
+    readings = [
+        make_reading(0.0, 89, 4, 17.2, [("MAHESHRAM", 51, 42), ("COX", 0, 4)], ("POWLES", 5.2, 36, 1, 0)),
+        # Team score jumps +6 before batter card updates on milestone banner; NO bowler runs yet
+        make_reading(5.0, 95, 4, 17.3, [("MAHESHRAM", 51, 42)], None),
+        # Batter catches up +6 (team score stays 95) -> must cancel pending extras and emit SIX cleanly!
+        make_reading(10.0, 95, 4, 17.3, [("MAHESHRAM", 57, 43), ("COX", 0, 4)], ("POWLES", 5.3, 42, 1, 0)),
+        # Transient OCR dip in team wickets (4 -> 2 -> 4)
+        make_reading(15.0, 95, 2, 17.4, [("MAHESHRAM", 57, 44), ("COX", 0, 4)], ("POWLES", 5.4, 42, 1, 0)),
+        make_reading(20.0, 96, 4, 17.5, [("MAHESHRAM", 58, 45), ("COX", 0, 4)], ("POWLES", 5.5, 43, 1, 0)),
+    ]
+    cleaned = MatchStateSynchronizer.filter_glitches(readings)
+    events = ScoreboardEventDetector().detect_events(cleaned)
+    ev_types = [e.event_type for e in events]
+    assert EventType.SIX in ev_types
+    assert EventType.EXTRAS not in ev_types
+    assert EventType.RUN_OUT not in ev_types

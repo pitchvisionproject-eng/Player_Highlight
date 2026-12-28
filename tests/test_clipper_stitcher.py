@@ -142,3 +142,66 @@ def test_clipper_key_highlights_vs_all_scoring_filter(tmp_path: Path) -> None:
         highlight_event_mode=HighlightEventMode.ALL_SCORING,
     )
     assert [c.event_type for c in all_clips] == [EventType.RUNS, EventType.FOUR]
+
+
+def test_player_journey_orders_entry_first_and_batter_wicket_last(tmp_path: Path) -> None:
+    video_path = make_synthetic_broadcast_video(tmp_path / "journey.mp4", duration_sec=16.0, fps=8, with_audio=False)
+    meta = probe_video(video_path)
+    events = [
+        CricketEvent(
+            event_id="ev_50",
+            event_type=EventType.HALF_CENTURY,
+            category=HighlightCategory.BATTER,
+            primary_player_id="pl_k",
+            primary_player_name="KOHLI",
+            scoreboard_change_ts=8.0,
+            delivery_start_ts=6.0,
+            delivery_end_ts=8.0,
+            confidence=0.95,
+        ),
+        CricketEvent(
+            event_id="ev_entry",
+            event_type=EventType.PLAYER_ENTRY,
+            category=HighlightCategory.BATTER,
+            primary_player_id="pl_k",
+            primary_player_name="KOHLI",
+            scoreboard_change_ts=2.0,
+            delivery_start_ts=1.0,
+            delivery_end_ts=3.0,
+            confidence=0.95,
+        ),
+        # Bowler wicket where Kohli is secondary_player_id (the batter dismissed)
+        CricketEvent(
+            event_id="ev_out",
+            event_type=EventType.WICKET,
+            category=HighlightCategory.BOWLER,
+            primary_player_id="pl_b",
+            primary_player_name="STARC",
+            secondary_player_id="pl_k",
+            secondary_player_name="KOHLI",
+            scoreboard_change_ts=13.0,
+            delivery_start_ts=11.0,
+            delivery_end_ts=13.5,
+            confidence=0.95,
+        ),
+    ]
+    clipper = ParallelVideoClipper()
+    clips = clipper.extract_clips(
+        video=meta,
+        events=events,
+        output_dir=tmp_path / "journey_clips",
+        target_category=HighlightCategory.BATTER,
+        selected_player_ids=["pl_k"],
+        selected_event_types=[EventType.PLAYER_ENTRY, EventType.HALF_CENTURY, EventType.WICKET],
+        include_player_journey=True,
+    )
+    assert [c.event_type for c in clips] == [
+        EventType.PLAYER_ENTRY,
+        EventType.HALF_CENTURY,
+        EventType.WICKET,
+    ]
+    assert [c.journey_order for c in clips] == [0, 1, 2]
+
+    reels = HighlightStitcher().stitch_all(clips, output_dir=tmp_path / "journey_reels", has_audio=False)
+    assert len(reels) == 1
+    assert reels[0].clip_ids == [c.clip_id for c in clips]

@@ -140,22 +140,33 @@ def detect_hardware_encoder() -> str:
     return "libx264"
 
 
-def compute_optimal_workers(requested: int, max_ram_percent: float = 85.0, task_kind: str = "analysis") -> int:
+def compute_torch_threads_per_worker(workers: int) -> int:
+    """Divide CPU cores evenly across parallel EasyOCR processes to avoid thread thrashing."""
+    cpu_count = os.cpu_count() or 2
+    eff_workers = max(1, workers)
+    return max(1, min(8, cpu_count // eff_workers))
+
+
+def compute_optimal_workers(requested: int, max_ram_percent: float = 92.0, task_kind: str = "analysis") -> int:
     """Dynamically determine concurrent worker count from CPU, RAM, and GPU state."""
-    if requested > 0:
-        return requested
     cpu_count = os.cpu_count() or 2
     vm = psutil.virtual_memory()
     avail_gb = vm.available / (1024 ** 3)
+    if requested > 0:
+        if task_kind == "analysis" and vm.percent >= max_ram_percent:
+            return 1
+        return requested
     if vm.percent >= max_ram_percent:
         return 1
 
     if task_kind == "analysis":
-        # Thread-local EasyOCR readers + VideoCapture use ~0.45GB per worker
-        ram_cap = max(1, int(avail_gb // 0.55))
-        cpu_cap = max(1, min(cpu_count // 2 if cpu_count >= 4 else 1, 5))
+        # Each CPU EasyOCR worker process uses ~0.75 GB RAM; leave ~1.5 GB headroom for OS + FFmpeg.
+        # On a 12-CPU / 16-GB machine with GPU=False, 2-4 processes x (3-6 torch threads) avoids thrashing.
+        usable_gb = max(0.0, avail_gb - 1.5)
+        ram_cap = max(1, int(usable_gb // 0.75)) if usable_gb >= 0.75 else (2 if avail_gb >= 2.2 else 1)
+        cpu_cap = max(1, min(cpu_count // 3 if cpu_count >= 6 else max(1, cpu_count // 2), 4))
         return max(1, min(ram_cap, cpu_cap))
     # FFmpeg clipping workers are lightweight I/O + subprocess bound
-    ram_cap = max(1, int(avail_gb // 0.6))
-    cpu_cap = max(1, min(cpu_count, 6))
+    ram_cap = max(1, int(avail_gb // 0.45))
+    cpu_cap = max(1, min(cpu_count, 8))
     return max(1, min(ram_cap, cpu_cap))

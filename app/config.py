@@ -17,9 +17,19 @@ DB_PATH = DATA_DIR / "cricket_highlights.db"
 class SamplingConfig(BaseModel):
     """Adaptive frame sampling & segment partitioning configuration."""
 
-    base_sample_interval_sec: float = Field(default=1.5, ge=0.2, le=10.0)
-    burst_sample_interval_sec: float = Field(default=0.85, ge=0.1, le=2.0)
+    base_sample_interval_sec: float = Field(default=3.5, ge=0.2, le=10.0)
+    burst_sample_interval_sec: float = Field(default=1.0, ge=0.1, le=2.0)
     burst_duration_sec: float = Field(default=1.8, ge=0.5, le=15.0)
+    coarse_stride_sec: float = Field(
+        default=45.0,
+        ge=5.0,
+        le=120.0,
+        description="Fast coarse jump stride to locate where the target player is active on long videos.",
+    )
+    use_coarse_to_fine: bool = Field(
+        default=True,
+        description="Coarse-scan long videos to skip hours where the target player isn't on the scoreboard.",
+    )
     roi_diff_threshold: float = Field(
         default=0.024,
         ge=0.005,
@@ -27,7 +37,7 @@ class SamplingConfig(BaseModel):
         description="Max local-block MAD threshold on interior ROI grayscale to trigger burst + OCR.",
     )
     segment_duration_sec: float = Field(
-        default=120.0,
+        default=180.0,
         ge=15.0,
         le=1800.0,
         description="Duration of each parallel video analysis segment.",
@@ -65,21 +75,34 @@ class EventDetectionConfig(BaseModel):
     pre_event_sec: float = Field(default=6.0, ge=1.0, le=30.0)
     post_event_sec: float = Field(default=5.0, ge=1.0, le=30.0)
     min_event_confidence: float = Field(default=0.55, ge=0.1, le=0.95)
-    include_dot_balls: bool = Field(default=False)
+    include_dot_balls: bool = Field(default=True)
     include_singles_twos_threes: bool = Field(default=True)
-    highlight_event_mode: str = Field(default="key_highlights")  # key_highlights | all_scoring
+    stop_when_out: bool = Field(default=True)
+    dismissal_confirm_window_sec: float = Field(
+        default=60.0,
+        ge=10.0,
+        le=1200.0,
+        description="Keep scanning this many seconds (default 1 min) after a wicket to confirm the player did not reappear.",
+    )
+    burn_labels: bool = Field(default=True)
+    highlight_event_mode: str = Field(default="all_scoring")  # key_highlights | all_scoring
     duplicate_event_merge_sec: float = Field(default=5.0, ge=1.0, le=20.0)
 
 
 class WorkerConfig(BaseModel):
     """Parallelism, retry, and resource guardrails."""
 
-    max_analysis_workers: int = Field(default=0, ge=0, le=32, description="0 = auto-scale")
+    max_analysis_workers: int = Field(default=0, ge=0, le=32, description="0 = auto-scale RAM-safe")
     max_clip_workers: int = Field(default=0, ge=0, le=32, description="0 = auto-scale")
-    max_ram_percent: float = Field(default=85.0, ge=50.0, le=98.0)
+    max_ram_percent: float = Field(default=92.0, ge=50.0, le=98.0)
     max_retries: int = Field(default=2, ge=0, le=5)
     prefer_gpu: bool = Field(default=True)
-    ocr_backend: str = Field(default="easyocr", description="easyocr | tesseract | auto")
+    use_process_pool: bool = Field(
+        default=True,
+        description="Use separate OS processes for EasyOCR so workers bypass GIL & single-model lock.",
+    )
+    ocr_canvas_size: int = Field(default=960, ge=480, le=1920)
+    ocr_backend: str = Field(default="auto", description="auto | rapidocr | easyocr")
 
 
 class AppConfig(BaseModel):

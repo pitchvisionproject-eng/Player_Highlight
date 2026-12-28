@@ -23,6 +23,7 @@ class DeliveryTimestampLocator:
         events: Sequence[CricketEvent],
         video_duration_sec: float,
         roi: Optional[BoundingBox] = None,
+        cancel_event=None,
     ) -> list[CricketEvent]:
         """Refine delivery windows in a single pass over needed event windows."""
         if not events:
@@ -36,6 +37,8 @@ class DeliveryTimestampLocator:
             fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
             refined: list[CricketEvent] = []
             for ev in events:
+                if cancel_event and cancel_event.is_set():
+                    break
                 refined.append(self._refine_single(cap, fps, ev, video_duration_sec, roi))
             return refined
         finally:
@@ -120,6 +123,9 @@ class DeliveryTimestampLocator:
             update={
                 "delivery_start_ts": round(start_ts, 3),
                 "delivery_end_ts": round(end_ts, 3),
+                "action_anchor_ts": round(anchor_ts, 3),
+                "pre_event_sec": self.config.pre_event_sec,
+                "post_event_sec": self.config.post_event_sec,
             }
         )
 
@@ -167,5 +173,8 @@ class DeliveryTimestampLocator:
             update={
                 "delivery_start_ts": round(start_ts, 3),
                 "delivery_end_ts": round(end_ts, 3),
+                "action_anchor_ts": round(anchor, 3),
+                "pre_event_sec": self.config.pre_event_sec,
+                "post_event_sec": self.config.post_event_sec,
             }
         )

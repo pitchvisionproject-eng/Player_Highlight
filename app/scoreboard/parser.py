@@ -29,29 +29,185 @@ _BOWLER_FIGURES_RE = re.compile(
     r"\b(\d{1,2}(?:\.[0-5])?)\s*-\s*(\d{1,2})\s*-\s*(\d{1,3})\s*-\s*(\d{1,2})\b"
 )
 _BOWLER_WICKETS_RUNS_RE = re.compile(
-    r"(?<![0-9])(\d{1,2})\s*-\s*(\d{1,3})(?:\s+(\d{1,2}(?:\.[0-5])?))?\b"
+    r"(?<![0-9])(\d{1,2})\s*-\s*(\d{1,4})(?:\s+(\d{1,2}(?:\.[0-5])?))?\b"
 )
 _RUNS_BALLS_PAREN_RE = re.compile(
-    r"([A-Za-z0][A-Za-z0-9.\s']{1,24}?)(?:\s*([*>^\"'+])\s*|\s+|(?=\d))(\d{1,3})\s*\(\s*(\d{1,3})\s*\)"
+    r"(?:^|\s)[*>^\"'+▸►▶‣•]?\s*([A-Za-z0][A-Za-z0-9.\s']{1,24}?)(?:\s*([*>^\"'+▸►▶‣•])\s*|\s+|(?=\d))(\d{1,3})\s*\(\s*(\d{1,3})\s*\)[.,;:]*"
 )
 _RUNS_BALLS_COL_RE = re.compile(
-    r"^([A-Za-z0][A-Za-z0-9.\s']{1,24}?)\s*([*>^\"'+]?)\s+(\d{1,3})\s+(\d{1,3})(?:\s+(\d{1,2}))?(?:\s+(\d{1,2}))?$"
+    r"^([*>^\"'+▸►▶‣•]?)\s*([A-Za-z0][A-Za-z0-9.\s']{1,24}?)\s*([*>^\"'+▸►▶‣•]?)\s+(\d{1,3})\s+(\d{1,3})(?:\s+(\d{1,2}))?(?:\s+(\d{1,2}))?[.,;:]*$"
 )
 _MERGED_4DIGIT_COL_RE = re.compile(
-    r"^([A-Za-z0][A-Za-z0-9.\s']{1,24}?)\s*([*>^\"'+]?)\s+(\d{4})$"
+    r"^([*>^\"'+▸►▶‣•]?)\s*([A-Za-z0][A-Za-z0-9.\s']{1,24}?)\s*([*>^\"'+▸►▶‣•]?)\s+(\d{2,5})[.,;:]*$"
 )
 _FOUR_SIX_KV_RE = re.compile(r"(4s|6s|FOURS|SIXES)\s*[:=]?\s*(\d{1,2})", re.I)
 _WICKET_WORD_RE = re.compile(r"(\d{1,2})\s*W(?:KT)?S?\b", re.I)
-_DISMISSAL_LINE_RE = re.compile(r"\b(?:b|c|lbw|st|run\s+out)\s+[A-Z]", re.I)
+_DISMISSAL_LINE_RE = re.compile(
+    r"\b(?:c\s*&\s*b\s*[A-Z]|c\s*and\s*b\s*[A-Z]|c\s+[A-Z][A-Za-z.\s'-]{1,20}\s+b\s+[A-Z]|c[A-Z]{3,}b[A-Z]{3,}|lbw\s*b\s*[A-Z]|st\s+[A-Z][A-Za-z.\s'-]{1,20}\s+b\s+[A-Z]|run\s*out|hit\s*wicket|caught|bowled|stumped|\bwicket\b|\bb\s+[A-Z][A-Za-z]{2,})",
+    re.I,
+)
+
+
+def parse_dismissal_subtype(text: Optional[str]) -> Optional[str]:
+    """Classify dismissal kind from scoreboard dismissal text (handles glued OCR like lbwbPOWLES / candbMOUGHAL)."""
+    if not text:
+        return None
+    low = text.lower()
+    if "run out" in low or "runout" in low:
+        return "run_out"
+    if "hit wicket" in low or "hit wkt" in low:
+        return "hit_wicket"
+    if (
+        "c & b" in low
+        or "c&b" in low
+        or "candb" in low
+        or "c and b" in low
+        or "caught" in low
+        or re.search(r"\bc\s*[a-z][a-z.\s'-]{1,20}\s*b\s*[a-z]{2,}", low)
+    ):
+        return "caught"
+    if "stumped" in low or re.search(r"\bst\s*[a-z][a-z.\s'-]{1,20}\s*b\s*[a-z]{2,}", low):
+        return "stumped"
+    if "lbw" in low:
+        return "lbw"
+    if "bowled" in low or re.search(r"\bb\s+[a-z]{2,}", low):
+        return "bowled"
+    return None
+
+
+def is_player_name_on_scoreboard(
+    player_name: str,
+    reading: ScoreboardReading,
+    aliases: Sequence[str] = (),
+    threshold: float = 0.84,
+    exclude_bowler: bool = True,
+) -> bool:
+    """Return True if player_name appears as a batter on the scoreboard (parsed batters OR non-bowler raw OCR text).
+
+    - Always ignores bowler figure tokens (e.g. 'MAHESHRAM0-00.1') when exclude_bowler=True
+      so all-rounders bowling in Innings 1 are NEVER mistaken for batting!
+    - Still catches batters whose runs/balls briefly failed to parse (e.g. 'MAHESHRAM' sitting
+      in the batting area of raw_text) so they are NOT falsely declared OUT.
+    """
+    if not player_name or not reading.scoreboard_visible:
+        return False
+    for b in reading.batters:
+        if match_player_name(player_name, b.name, aliases) >= threshold:
+            return True
+    if exclude_bowler and reading.bowler is not None:
+        if match_player_name(player_name, reading.bowler.name, aliases) >= threshold:
+            return False
+    raw = reading.raw_text or ""
+    if not raw.strip():
+        return False
+    # Strip bowler-figure tokens like "MAHESHRAM0-00.1" / "MAHESHRAM 0-1 0.2" / "STARC 3.1-0-18-1"
+    # (match only the single bowler token adjacent to the figures so neighboring batter names are preserved!)
+    if exclude_bowler:
+        raw = re.sub(
+            r"\b[A-Za-z][A-Za-z0.']{2,20}\s*\d{1,2}(?:\.[0-5])?\s*-\s*\d{1,2}\s*-\s*\d{1,3}\s*-\s*\d{1,2}\b",
+            " ",
+            raw,
+        )
+        raw = re.sub(
+            r"\b[A-Za-z][A-Za-z0.']{2,20}\s*\d{1,2}\s*-\s*\d{1,4}(?:[.\s]\d{1,2})?",
+            " ",
+            raw,
+        )
+    # Check normalized words and adjacent word pairs in remaining OCR text (with 0->O fix)
+    cleaned_raw = re.sub(r"(?<=[A-Za-z])0(?=[A-Za-z])", "O", raw)
+    words = [w for w in re.split(r"[^A-Za-z]+", cleaned_raw) if len(w) >= 3]
+    for w in words:
+        if match_player_name(player_name, w, aliases) >= threshold:
+            return True
+    for i in range(len(words) - 1):
+        pair = f"{words[i]} {words[i + 1]}"
+        if match_player_name(player_name, pair, aliases) >= threshold:
+            return True
+    return False
+
+
+def match_player_name(query: str, canonical_name: str, aliases: Sequence[str] = ()) -> float:
+    """Return match score [0.0, 1.0] between a user query / OCR name and a player record.
+
+    Handles full names vs initial+surname (e.g. 'Virat Kohli' <-> 'V Kohli' <-> 'Kohli')
+    while keeping different explicit first initials strictly distinct ('R Sharma' vs 'I Sharma').
+    """
+    norm_q = re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9 ]", "", (query or "").upper())).strip()
+    if not norm_q:
+        return 0.0
+
+    candidates = [canonical_name, *aliases]
+    best = 0.0
+    parts_q = norm_q.split()
+    init_q = parts_q[0][0] if len(parts_q) >= 2 else None
+    sur_q = parts_q[-1]
+
+    for cand in candidates:
+        norm_c = re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9 ]", "", (cand or "").upper())).strip()
+        if not norm_c:
+            continue
+        if norm_q == norm_c:
+            return 1.0
+
+        parts_c = norm_c.split()
+        init_c = parts_c[0][0] if len(parts_c) >= 2 else None
+        sur_c = parts_c[-1]
+
+        # Reject conflicting explicit first initials when surname matches (R SHARMA vs I SHARMA)
+        if (
+            init_q
+            and init_c
+            and init_q != init_c
+            and (len(parts_q[0]) == 1 or len(parts_c[0]) == 1)
+        ):
+            continue
+
+        # Full name vs initial+surname (VIRAT KOHLI <-> V KOHLI)
+        if (
+            init_q
+            and init_c
+            and init_q == init_c
+            and sur_q == sur_c
+            and len(sur_q) >= 3
+            and (len(parts_q[0]) == 1 or len(parts_c[0]) == 1)
+        ):
+            best = max(best, 0.95)
+            continue
+
+        # Full/initial name vs surname-only (KOHLI <-> V KOHLI / VIRAT KOHLI)
+        if sur_q == sur_c and len(sur_q) >= 4 and (init_q is None or init_c is None):
+            best = max(best, 0.88)
+            continue
+
+        # Slight OCR clip (CHAPMAN <-> HAPMAN)
+        if (
+            len(norm_q) >= 5
+            and len(norm_c) >= 5
+            and abs(len(norm_q) - len(norm_c)) <= 2
+            and (norm_q in norm_c or norm_c in norm_q)
+        ):
+            best = max(best, 0.86)
+            continue
+
+        ratio = SequenceMatcher(None, norm_q, norm_c).ratio()
+        if ratio >= 0.84 and len(norm_q) >= 4:
+            best = max(best, ratio)
+
+    return best
 
 _STOPWORDS = {
     "OV", "OVERS", "OVER", "OVS", "REMAINING", "REM", "RUN", "RATE", "CRR", "RRR", "RR",
-    "TARGET", "VS", "EXTRAS", "WD", "NB", "LB", "BYE", "BYES", "ND", "BAT", "BOWL",
-    "BOWLING", "BATTING", "TOTAL", "SCORE", "RUNS", "BALLS", "WICKET", "WICKETS",
-    "LIVE", "MATCH", "TEST", "ODI", "T20", "IPL", "IND", "AUS", "ENG", "PAK",
+    "TARGET", "VS", "EXTRAS", "WD", "NB", "LB", "BYE", "BYES", "ND", "BAT", "BATTER",
+    "BOWL", "BOWLER", "BOWLING", "BATTING", "TOTAL", "SCORE", "RUNS", "BALLS", "WICKET",
+    "WICKETS", "LIVE", "MATCH", "TEST", "ODI", "T20", "IPL", "IND", "AUS", "ENG", "PAK",
     "NZ", "SA", "SL", "WI", "BAN", "AFG", "CSK", "MI", "RCB", "KKR", "DC",
     "PBKS", "SRH", "GT", "LSG", "NEED", "TO", "WIN", "FROM", "4S", "6S", "65",
     "PP1", "PP2", "PP3", "SR", "MINS", "MIN", "CC", "XI", "XL", "1ST", "IST",
+    "PSHIP", "P'SHIP", "SHIP", "PARTNERSHIP", "FINAL", "ECON", "SPEED", "KM", "KMH",
+    "NEXT", "LAST", "WIN", "SRI", "LANKA", "INDIA",
+    "PRE", "TOSS", "NVPLAY", "PLAY", "RESUME", "PLAXIU", "FOUNDED", "ILLTS", "ELTRS", "TX",
+    "CLUB", "CRICKET", "MOTUS", "TRUCK", "VAN", "FLITWICK", "POTTERS", "BAR", "EST",
+    "ALL", "DLLERS", "WPLA", "UPB", "AEA",
 }
 
 
@@ -70,13 +226,21 @@ def balls_to_overs(balls: int) -> float:
 
 
 def _clean_player_name(raw: str) -> tuple[str, bool]:
-    on_strike = any(ch in raw for ch in ("*", ">", "^", '"', "+"))
-    # Preserve apostrophes inside names (e.g. O'DONNELL), fix OCR 0' -> O' first
+    on_strike = any(ch in raw for ch in ("*", ">", "^", '"', "+", "▸", "►", "▶", "‣"))
+    # Preserve apostrophes inside names (e.g. O'DONNELL), fix OCR 0 -> O inside words (e.g. M0UGHAL -> MOUGHAL)
     fixed = re.sub(r"\b0(?='[A-Za-z])", "O", raw)
-    cleaned = re.sub(r"[*>^\"+|:\[\]()]+", " ", fixed)
+    fixed = re.sub(r"(?<=[A-Za-z])0(?=[A-Za-z])", "O", fixed)
+    cleaned = re.sub(r"[*>^\"'+▸►▶‣•|:\[\]()]+", " ", fixed)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-'")
-    # Remove leading role labels like "BAT:" or "BOWL:"
+    # Remove leading role labels like "BAT:" or "BOWL:" and trailing status / glued dismissal clauses
+    # e.g. "CHARLIESCOTT LBWBPOWLES" -> "CHARLIESCOTT", "HUSSAIN CANDBMOUGHAL" -> "HUSSAIN", "HERFT CJOELOWEBMOUGHAL" -> "HERFT"
     cleaned = re.sub(r"^(?:BATTER|BAT|BOWLER|BOWL)\s+", "", cleaned, flags=re.I).strip()
+    cleaned = re.sub(
+        r"\s+(?:LBW\s*B\s*[A-Z0-9]+|C\s*(?:&|AND)\s*B\s*[A-Z0-9]+|C[A-Z]{3,}B[A-Z]{3,}|RUN\s*OUT.*|ST\s+[A-Z]+\s+B\s+[A-Z]+|B\s+[A-Z]{2,}|WICKET|NOT\s+OUT|OUT|RETIRED(?:\s+(?:HURT|OUT))?|RET)\s*$",
+        "",
+        cleaned,
+        flags=re.I,
+    ).strip()
     return cleaned.upper(), on_strike
 
 
@@ -86,13 +250,16 @@ def _is_valid_player_name(name: str) -> bool:
     tokens = [t for t in name.split() if t]
     if not tokens:
         return False
+    # Reject club/team banners like "POTTERS BAR CC" or "FLITWICK CRICKET CLUB"
+    if any(t in {"CC", "CLUB", "CRICKET", "ACADEMY", "XI", "COUNTY", "REMAINING", "RATE", "MINS", "EXTRAS", "WICKET", "OVERS"} for t in tokens):
+        return False
     if all(t in _STOPWORDS for t in tokens):
         return False
     if any(t in _STOPWORDS for t in tokens) and len(tokens) <= 2:
-        # Reject phrases like "RUN RATE" or "OVERS REMAINING"
         if sum(1 for t in tokens if t in _STOPWORDS) == len(tokens):
             return False
-    if any(t in {"REMAINING", "RATE", "MINS", "EXTRAS", "WICKET", "OVERS"} for t in tokens):
+    # Reject obvious OCR noise (3+ words usually means glued batter+bowler names)
+    if len(tokens) >= 3 and len(name) > 18:
         return False
     alpha_count = sum(c.isalpha() for c in name)
     digit_count = sum(c.isdigit() for c in name)
@@ -126,7 +293,7 @@ def _group_tokens_into_lines(tokens: Sequence[OCRToken]) -> list[list[OCRToken]]
 
 
 def _is_alpha_name_token(text: str) -> bool:
-    cleaned = re.sub(r"[*>^\"'+.\s']", "", text)
+    cleaned = re.sub(r"[*>^\"'+▸►▶‣•.\s']", "", text)
     return len(cleaned) >= 2 and cleaned.isalpha()
 
 
@@ -155,19 +322,65 @@ def _split_line_segments(line_tokens: Sequence[OCRToken]) -> list[str]:
                 segments[-1].append(cleaned)
 
     push_token_parts(line_tokens[0].text)
+    _NON_NAME_TAIL = {"OV", "OVS", "OVER", "OVERS", "W", "WKTS", "RUN", "RATE", "NOT", "OUT", "4S", "6S", "PP1", "PP2", "PP3", "REM", "REMAINING"}
     for prev, curr in zip(line_tokens, line_tokens[1:]):
         gap = curr.x1 - prev.x2
         prev_is_team_score = bool(re.fullmatch(r"(?:[A-Z]{2,5}\s+)?\d{1,3}\s*[/\-]\s*\d{1,2}", prev.text.strip()))
+        curr_first_word = re.match(r"^[*>^\"'+▸►▶‣•]?\s*([A-Za-z][A-Za-z0]{1,})", curr.text.strip())
+        curr_head_up = curr_first_word.group(1).upper() if curr_first_word else ""
+        # Split cleanly between previous player's trailing numbers (e.g. "13 31", "01") and next player/bowler token (e.g. "MOUGHAL", "CHAPMAN 1-6 3")
+        stats_then_new_name = (
+            _is_numeric_stats_token(prev.text)
+            and curr_first_word is not None
+            and curr_head_up not in _NON_NAME_TAIL
+            and len(curr_head_up) >= 3
+        )
+        curr_is_bowler_token = bool(
+            re.match(r"^[A-Za-z][A-Za-z0.\s']{2,20}\s+\d{1,2}\s*-\s*\d{1,3}", curr.text.strip())
+        )
         keep_name_and_stats_together = (
             _is_alpha_name_token(prev.text)
             and _is_numeric_stats_token(curr.text)
             and gap <= avg_h * 6.5
         )
-        if prev_is_team_score or (not keep_name_and_stats_together and gap > avg_h * 2.2):
+        if prev_is_team_score or stats_then_new_name or curr_is_bowler_token or (not keep_name_and_stats_together and gap > avg_h * 2.2):
             segments.append([])
         push_token_parts(curr.text)
 
     return [" ".join(seg).strip() for seg in segments if seg]
+
+
+def _extract_vertical_card_segments(lines: Sequence[Sequence[OCRToken]]) -> list[str]:
+    """Pair horizontally-aligned stacked player cards (e.g. name row above stats row above 4s/6s row)."""
+    if len(lines) < 2:
+        return []
+    card_segments: list[str] = []
+    for row_idx in range(len(lines) - 1):
+        name_row = lines[row_idx]
+        stat_row = lines[row_idx + 1]
+        # Only trigger when name_row contains pure-alpha player name tokens and stat_row has numeric tokens below them
+        name_tokens = [t for t in name_row if _is_alpha_name_token(t.text)]
+        stat_tokens = [t for t in stat_row if any(c.isdigit() for c in t.text)]
+        if not name_tokens or not stat_tokens:
+            continue
+        extra_row = lines[row_idx + 2] if row_idx + 2 < len(lines) else []
+        for nt in name_tokens:
+            # Find closest stat token in the row below within reasonable horizontal column overlap/proximity
+            col_pad = max(60.0, (nt.x2 - nt.x1) * 0.75)
+            aligned_stats = [
+                st
+                for st in stat_tokens
+                if not (st.x2 < nt.x1 - col_pad or st.x1 > nt.x2 + col_pad)
+            ]
+            if not aligned_stats:
+                continue
+            aligned_stats.sort(key=lambda t: abs(t.cx - nt.cx))
+            parts = [nt.text, aligned_stats[0].text]
+            for et in extra_row:
+                if not (et.x2 < nt.x1 - col_pad or et.x1 > nt.x2 + col_pad):
+                    parts.append(et.text)
+            card_segments.append(" ".join(parts))
+    return card_segments
 
 
 class ScoreboardParser:
@@ -198,6 +411,11 @@ class ScoreboardParser:
         segments: list[str] = []
         for ln in lines:
             segments.extend(_split_line_segments(ln))
+        # Also include vertically stacked player cards (name above runs/balls above 4s/6s)
+        card_segs = _extract_vertical_card_segments(lines)
+        for cs in card_segs:
+            if cs not in segments:
+                segments.append(cs)
         if not segments:
             segments = line_strings
 
@@ -249,8 +467,29 @@ class ScoreboardParser:
                     overs = float(f"{int(md.group(1))}.{int(md.group(2))}")
                     break
 
+        # Capture whole-number overs printed directly underneath team score (e.g. "92/4" above "30")
+        if overs is None and team_runs is not None:
+            score_tok = next(
+                (t for t in tokens if _TEAM_SCORE_RE.search(t.text) and "/" in t.text),
+                None,
+            )
+            if score_tok is not None:
+                for t in tokens:
+                    txt_s = t.text.strip()
+                    if re.fullmatch(r"\d{1,2}", txt_s) and t.cy > score_tok.cy and abs(t.cx - score_tok.cx) <= max(65.0, (score_tok.x2 - score_tok.x1) * 0.85):
+                        ov_int = int(txt_s)
+                        if 0 <= ov_int <= 90:
+                            overs = float(ov_int)
+                            break
+
         batters: list[BatterStats] = []
         bowler: Optional[BowlerStats] = None
+        dismissal_texts: list[str] = []
+
+        # Capture any dismissal cues across full lines (e.g. "c Gill b Starc", "run out (Maxwell)")
+        for ln_str in line_strings:
+            if _DISMISSAL_LINE_RE.search(ln_str):
+                dismissal_texts.append(ln_str.strip())
 
         # 2. Parse bowler and batter segments
         for seg in segments:
@@ -269,16 +508,19 @@ class ScoreboardParser:
                         name_part = tail_alpha.group(1).strip()
                 b_name, _ = _clean_player_name(name_part)
                 if _is_valid_player_name(b_name):
-                    b_overs = float(m_fig.group(1))
-                    bowler = BowlerStats(
-                        name=b_name,
-                        overs=b_overs,
-                        overs_balls=overs_to_balls(b_overs),
-                        maidens=int(m_fig.group(2)),
-                        runs_conceded=int(m_fig.group(3)),
-                        wickets=int(m_fig.group(4)),
-                        confidence=round(avg_conf, 3),
-                    )
+                    b_wickets = int(m_fig.group(4))
+                    b_runs = int(m_fig.group(3))
+                    if b_wickets <= 10 and b_runs <= 250:
+                        b_overs = float(m_fig.group(1))
+                        bowler = BowlerStats(
+                            name=b_name,
+                            overs=b_overs,
+                            overs_balls=overs_to_balls(b_overs),
+                            maidens=int(m_fig.group(2)),
+                            runs_conceded=b_runs,
+                            wickets=b_wickets,
+                            confidence=round(avg_conf, 3),
+                        )
                     # Don't skip if segment also held batters before bowler stats
                     if not _RUNS_BALLS_PAREN_RE.search(seg_clean[: m_fig.start()]):
                         continue
@@ -322,12 +564,13 @@ class ScoreboardParser:
 
             m_col = _RUNS_BALLS_COL_RE.match(seg_clean)
             if m_col:
-                b_name, star = _clean_player_name(m_col.group(1))
-                on_strike = star or bool(m_col.group(2))
-                n1 = int(m_col.group(3))
-                n2 = int(m_col.group(4))
-                n3 = int(m_col.group(5)) if m_col.group(5) is not None else None
-                n4 = int(m_col.group(6)) if m_col.group(6) is not None else None
+                lead_star = bool(m_col.group(1))
+                b_name, star = _clean_player_name(m_col.group(2))
+                on_strike = lead_star or star or bool(m_col.group(3))
+                n1 = int(m_col.group(4))
+                n2 = int(m_col.group(5))
+                n3 = int(m_col.group(6)) if m_col.group(6) is not None else None
+                n4 = int(m_col.group(7)) if m_col.group(7) is not None else None
                 if _is_valid_player_name(b_name) and not self._is_same_as_team(b_name, team_name):
                     batters.append(
                         BatterStats(
@@ -344,11 +587,24 @@ class ScoreboardParser:
 
             m_4d = _MERGED_4DIGIT_COL_RE.match(seg_clean)
             if m_4d:
-                b_name, star = _clean_player_name(m_4d.group(1))
-                on_strike = star or bool(m_4d.group(2))
-                d4 = m_4d.group(3)
-                r_val, b_val = int(d4[:2]), int(d4[2:])
-                if _is_valid_player_name(b_name) and not self._is_same_as_team(b_name, team_name):
+                lead_star = bool(m_4d.group(1))
+                b_name, star = _clean_player_name(m_4d.group(2))
+                on_strike = lead_star or star or bool(m_4d.group(3))
+                d_str = m_4d.group(4)
+                if len(d_str) == 2:
+                    # Merged single-digit runs + balls e.g. "MAHESHRAM 39" -> 3 (9), "MOUGHAL 01" -> 0 (1)
+                    r_val, b_val = int(d_str[0]), int(d_str[1])
+                elif len(d_str) == 4:
+                    r_val, b_val = int(d_str[:2]), int(d_str[2:])
+                elif len(d_str) == 5:
+                    cand_r = int(d_str[:3])
+                    if cand_r <= 250:
+                        r_val, b_val = cand_r, int(d_str[3:])
+                    else:
+                        r_val, b_val = int(d_str[:2]), int(d_str[2:])
+                else:
+                    r_val, b_val = int(d_str[:1]), int(d_str[1:])
+                if r_val <= 300 and b_val <= 350 and _is_valid_player_name(b_name) and not self._is_same_as_team(b_name, team_name):
                     batters.append(
                         BatterStats(
                             name=b_name,
@@ -377,6 +633,15 @@ class ScoreboardParser:
                 dedup_batters[b.name] = b
 
         final_batters = list(dedup_batters.values())[:2]
+        # On single-batter milestone cards (e.g. "MAHESHRAM not out 51 42" + row 2 "4s 9  6s 0"),
+        # attach 4s/6s from raw_text when missing.
+        if len(final_batters) == 1 and (final_batters[0].fours is None or final_batters[0].sixes is None):
+            f_all, s_all = self._extract_boundary_counts(raw_text)
+            if f_all is not None and final_batters[0].fours is None:
+                final_batters[0].fours = f_all
+            if s_all is not None and final_batters[0].sixes is None:
+                final_batters[0].sixes = s_all
+
         # Compute overall structured reading confidence
         signals = 0
         if team_runs is not None:
@@ -388,8 +653,19 @@ class ScoreboardParser:
         if bowler is not None:
             signals += 1
 
+        # Non-scoreboard splash/replay screens with zero structured cricket signals
+        if signals == 0:
+            return ScoreboardReading(
+                timestamp_sec=timestamp_sec,
+                frame_index=frame_index,
+                scoreboard_visible=False,
+                roi=roi,
+                raw_text=raw_text,
+                confidence=round(avg_conf * 0.25, 4),
+            )
+
         struct_factor = min(1.0, signals / 3.0)
-        overall_conf = round(avg_conf * (0.4 + 0.6 * struct_factor), 4) if signals > 0 else round(avg_conf * 0.25, 4)
+        overall_conf = round(avg_conf * (0.4 + 0.6 * struct_factor), 4)
 
         return ScoreboardReading(
             timestamp_sec=timestamp_sec,
@@ -403,6 +679,7 @@ class ScoreboardParser:
             overs_balls=overs_to_balls(overs),
             batters=final_batters,
             bowler=bowler,
+            dismissal_text=" | ".join(dismissal_texts) if dismissal_texts else None,
             raw_text=raw_text,
             confidence=overall_conf,
         )
@@ -425,6 +702,8 @@ class ScoreboardParser:
     @staticmethod
     def _parse_bowler_segment(seg: str, avg_conf: float) -> Optional[BowlerStats]:
         cleaned = re.sub(r"^(?:BOWLER|BOWL)\s*[:\-]?\s*", "", seg, flags=re.I).strip()
+        # Fix OCR digit-for-letter inside bowler name (e.g. "M0UGHAL 2-20 3.2" -> "MOUGHAL 2-20 3.2")
+        cleaned = re.sub(r"(?<=[A-Za-z])0(?=[A-Za-z])", "O", cleaned)
         # Handle merged W-R+decimal-overs like "CHAPMAN 1-32.1" -> wickets=1, runs=3, overs=2.1
         m_merged = re.search(r"(?<![0-9])(\d{1,2})\s*-\s*(\d{2,})(\.[0-5])\b", cleaned)
         if m_merged:
@@ -437,16 +716,17 @@ class ScoreboardParser:
                     r_digits = m_merged.group(2)
                     runs_conc = int(r_digits[:-1])
                     b_overs = float(f"{r_digits[-1]}{m_merged.group(3)}")
-                    return BowlerStats(
-                        name=b_name,
-                        overs=b_overs,
-                        overs_balls=overs_to_balls(b_overs),
-                        runs_conceded=runs_conc,
-                        wickets=wickets,
-                        confidence=round(avg_conf * 0.9, 3),
-                    )
+                    if wickets <= 10 and runs_conc <= 250 and b_overs <= 60.0:
+                        return BowlerStats(
+                            name=b_name,
+                            overs=b_overs,
+                            overs_balls=overs_to_balls(b_overs),
+                            runs_conceded=runs_conc,
+                            wickets=wickets,
+                            confidence=round(avg_conf * 0.9, 3),
+                        )
 
-        # Pattern A: "NAME W-R (O)" or "NAME W-R O"
+        # Pattern A: "NAME W-R (O)" or "NAME W-R O" (also recovers dot-dropped overs like "1-3652" or "1-1525")
         m_wr = _BOWLER_WICKETS_RUNS_RE.search(cleaned)
         m_ov = _OVERS_DECIMAL_RE.search(cleaned)
         if m_wr:
@@ -457,12 +737,31 @@ class ScoreboardParser:
                 b_name, _ = _clean_player_name(name_raw)
                 if _is_valid_player_name(b_name):
                     wickets = int(m_wr.group(1))
-                    runs_conc = int(m_wr.group(2))
+                    if wickets > 10:
+                        return None
+                    r_raw = m_wr.group(2)
+                    runs_conc = int(r_raw)
                     b_overs: Optional[float] = None
                     if m_ov:
                         b_overs = float(f"{int(m_ov.group(1))}.{int(m_ov.group(2))}")
                     elif m_wr.group(3):
                         b_overs = float(m_wr.group(3))
+
+                    # Recover runs + overs when OCR drops space and decimal (e.g. 1-3652 -> 36 runs, 5.2 ov)
+                    if b_overs is None and runs_conc > 200 and len(r_raw) >= 3:
+                        if len(r_raw) == 4 and int(r_raw[-1]) <= 5:
+                            b_overs = float(f"{int(r_raw[-2])}.{int(r_raw[-1])}")
+                            runs_conc = int(r_raw[:-2])
+                        elif len(r_raw) == 3:
+                            if int(r_raw[-1]) <= 5 and int(r_raw[:-2]) <= 15 and int(r_raw[-2]) <= 5:
+                                b_overs = float(f"{int(r_raw[-2])}.{int(r_raw[-1])}")
+                                runs_conc = int(r_raw[:-2])
+                            elif runs_conc > 200:
+                                b_overs = float(int(r_raw[-1]))
+                                runs_conc = int(r_raw[:-1])
+
+                    if runs_conc > 250:
+                        return None
                     if b_overs is not None and b_overs > 50.0:
                         b_overs = None
                     return BowlerStats(
@@ -509,6 +808,13 @@ class ScoreboardParser:
         else:
             return None
 
+        if wickets is not None and wickets > 10:
+            return None
+        if runs_conc is not None and runs_conc > 250:
+            return None
+        if b_overs is not None and b_overs > 60.0:
+            b_overs = None
+
         return BowlerStats(
             name=b_name,
             overs=b_overs,
@@ -529,7 +835,8 @@ class PlayerRegistry:
 
     @staticmethod
     def _normalize(name: str) -> str:
-        return re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9 ]", "", name.upper())).strip()
+        cleaned, _ = _clean_player_name(name or "")
+        return re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9 ]", "", cleaned.upper())).strip()
 
     @staticmethod
     def _split_initial_surname(norm_name: str) -> tuple[Optional[str], str]:
@@ -564,14 +871,21 @@ class PlayerRegistry:
 
         init_a, sur_a = self._split_initial_surname(norm)
         best_pid: Optional[str] = None
-        best_ratio = 0.0
+        best_score = 0.0
 
         for pid, rec in self._players.items():
             cand_norm = self._normalize(rec.canonical_name)
             init_b, sur_b = self._split_initial_surname(cand_norm)
 
-            # Never merge two players with explicitly different first initials on same surname (e.g. R SHARMA vs I SHARMA)
-            if init_a and init_b and init_a != init_b:
+            # Never merge two players with explicitly different single-letter initials on same surname (e.g. R SHARMA vs I SHARMA)
+            parts_a = norm.split()
+            parts_b = cand_norm.split()
+            if (
+                init_a
+                and init_b
+                and init_a != init_b
+                and (len(parts_a[0]) == 1 or len(parts_b[0]) == 1)
+            ):
                 continue
 
             # Allow surname match when one reading omits initial (e.g. "KOHLI" and "V KOHLI") only if unique
@@ -584,31 +898,25 @@ class PlayerRegistry:
                 if len(same_surname_matches) == 1:
                     return pid
 
-            # Match slightly clipped prefixes/suffixes like HAPMAN <-> CHAPMAN
-            if (
-                len(norm) >= 5
-                and len(cand_norm) >= 5
-                and abs(len(norm) - len(cand_norm)) <= 2
-                and (norm in cand_norm or cand_norm in norm)
-            ):
-                return pid
-
-            ratio = SequenceMatcher(None, norm, cand_norm).ratio()
-            if ratio >= 0.85 and len(norm) >= 4 and ratio > best_ratio:
-                best_ratio = ratio
+            score = match_player_name(raw_name, rec.canonical_name, rec.aliases)
+            if score >= 0.84 and score > best_score:
+                best_score = score
                 best_pid = pid
 
         return best_pid
 
     def register_or_update_batter(self, batter: BatterStats, timestamp_sec: float) -> PlayerRecord:
-        pid = self._find_match(batter.name)
+        clean_bname, _ = _clean_player_name(batter.name)
+        eff_name = clean_bname or batter.name.strip().upper()
+        pid = self._find_match(eff_name)
         if pid is None:
             pid = f"pl_{uuid.uuid4().hex[:8]}"
             rec = PlayerRecord(
                 player_id=pid,
-                canonical_name=batter.name.strip().upper(),
+                canonical_name=eff_name,
                 roles=[PlayerRole.BATTER],
                 first_seen_sec=timestamp_sec,
+                first_batter_seen_sec=timestamp_sec,
                 last_seen_sec=timestamp_sec,
                 confidence=batter.confidence,
             )
@@ -616,8 +924,12 @@ class PlayerRegistry:
             self._sightings[pid] = 1
         else:
             rec = self._players[pid]
+            if rec.first_batter_seen_sec is None:
+                rec.first_batter_seen_sec = timestamp_sec
+            else:
+                rec.first_batter_seen_sec = min(rec.first_batter_seen_sec, timestamp_sec)
             self._sightings[pid] = self._sightings.get(pid, 1) + 1
-            self._promote_canonical_name(rec, batter.name)
+            self._promote_canonical_name(rec, eff_name)
             if PlayerRole.BOWLER in rec.roles and PlayerRole.ALLROUNDER not in rec.roles:
                 rec.roles = [PlayerRole.ALLROUNDER]
             elif PlayerRole.BATTER not in rec.roles and PlayerRole.ALLROUNDER not in rec.roles:
@@ -644,6 +956,7 @@ class PlayerRegistry:
                 canonical_name=bowler.name.strip().upper(),
                 roles=[PlayerRole.BOWLER],
                 first_seen_sec=timestamp_sec,
+                first_bowler_seen_sec=timestamp_sec,
                 last_seen_sec=timestamp_sec,
                 confidence=bowler.confidence,
             )
@@ -651,6 +964,10 @@ class PlayerRegistry:
             self._sightings[pid] = 1
         else:
             rec = self._players[pid]
+            if rec.first_bowler_seen_sec is None:
+                rec.first_bowler_seen_sec = timestamp_sec
+            else:
+                rec.first_bowler_seen_sec = min(rec.first_bowler_seen_sec, timestamp_sec)
             self._sightings[pid] = self._sightings.get(pid, 1) + 1
             self._promote_canonical_name(rec, bowler.name)
             if PlayerRole.BATTER in rec.roles and PlayerRole.ALLROUNDER not in rec.roles:
@@ -658,13 +975,13 @@ class PlayerRegistry:
             elif PlayerRole.BOWLER not in rec.roles and PlayerRole.ALLROUNDER not in rec.roles:
                 rec.roles.append(PlayerRole.BOWLER)
 
-        if bowler.overs is not None:
+        if bowler.overs is not None and 0 <= bowler.overs <= 60.0:
             rec.latest_overs = max(rec.latest_overs, bowler.overs)
-        if bowler.runs_conceded is not None:
+        if bowler.runs_conceded is not None and 0 <= bowler.runs_conceded <= 250:
             rec.latest_runs_conceded = max(rec.latest_runs_conceded, bowler.runs_conceded)
-        if bowler.wickets is not None:
+        if bowler.wickets is not None and 0 <= bowler.wickets <= 10:
             rec.latest_wickets = max(rec.latest_wickets, bowler.wickets)
-        if bowler.maidens is not None:
+        if bowler.maidens is not None and 0 <= bowler.maidens <= 30:
             rec.latest_maidens = max(rec.latest_maidens, bowler.maidens)
         rec.last_seen_sec = max(rec.last_seen_sec, timestamp_sec)
         rec.confidence = max(rec.confidence, bowler.confidence)
