@@ -201,6 +201,19 @@
         <video id="piecePreviewVideo" controls preload="metadata"></video>
       </div>
 
+      <div class="quick-select-bar">
+        <div class="quick-presets">
+          <span class="muted"><strong>Quick select:</strong></span>
+          <button type="button" class="btn-chip" id="qsAllBtn">All</button>
+          <button type="button" class="btn-chip" id="qsNoneBtn">None</button>
+          <button type="button" class="btn-chip" id="qsWicketsBtn">Wickets Only</button>
+          <button type="button" class="btn-chip" id="qsWicketsMaidensBtn">Wickets + Maidens</button>
+          <button type="button" class="btn-chip" id="qsBoundariesBtn">4s, 6s &amp; 50/100</button>
+          <button type="button" class="btn-chip" id="qsVisibleBtn">Check Visible</button>
+        </div>
+        <div id="eventTypePills" class="event-type-pills"></div>
+      </div>
+
       <div class="table-wrap events-table-wrap">
         <table>
           <thead>
@@ -225,16 +238,19 @@
       </div>
 
       <div class="generate-footer">
-        <div id="selectionSummary" class="muted">After processing stops, review &amp; edit Pre/Post timing here, then combine with one click.</div>
-        <button id="regenBtn" class="btn primary hidden">Combine All Clips &amp; Generate Highlight</button>
+        <div id="selectionSummary" class="muted">After processing stops, pick exact event types or rows, edit Pre/Post timing, and combine with one click.</div>
+        <div class="footer-btns">
+          <button id="combineSelectedBtn" class="btn secondary hidden">Combine Checked Only</button>
+          <button id="regenBtn" class="btn primary hidden">Combine All Clips &amp; Generate Highlight</button>
+        </div>
       </div>
     </section>
 
     <section class="panel highlights-panel">
       <h2>4. Download Videos (Highlights Only &amp; All Events)</h2>
       <p class="muted" style="margin-top:-6px;">
-        <strong>Highlights Only:</strong> Opening/Entry, 4s, 6s, 4+ runs, Milestones (50/100/150/200), Wickets, Maidens, Dismissal.<br />
-        <strong>All Events:</strong> Every single ball &amp; event including 0s (dots), 1s, 2s, 3s, 4s, 6s, wides, no-balls, byes, leg-byes, milestones &amp; out.
+        <strong>Highlights Only:</strong> <em>Batter</em> &mdash; Opening/Entry, 4s, 6s, 4+ runs, Milestones (50/100/150/200), Out. <em>Bowler</em> &mdash; Wickets only (no entry/exit).<br />
+        <strong>All Events:</strong> Every single ball &amp; event including 0s (dots), 1s, 2s, 3s, 4s, 6s, wides, no-balls, byes, leg-byes, maiden overs, milestones &amp; out.
       </p>
       <div id="highlightsGrid" class="highlights-grid">
         <p class="muted">Click <strong>Combine All Clips &amp; Generate Highlight</strong> to produce both downloadable MP4 videos.</p>

@@ -19,13 +19,7 @@ def _is_highlight_clip(clip: ExtractedClip, events_by_id: dict[str, CricketEvent
 
         return is_broadcast_highlight_event(ev, clip.role)
     if clip.role == HighlightCategory.BOWLER:
-        return clip.event_type in (
-            EventType.PLAYER_ENTRY,
-            EventType.WICKET,
-            EventType.RUN_OUT,
-            EventType.MAIDEN_OVER,
-            EventType.MILESTONE,
-        )
+        return clip.event_type == EventType.WICKET
     return clip.event_type in (
         EventType.PLAYER_ENTRY,
         EventType.FOUR,
@@ -135,6 +129,10 @@ class HighlightStitcher:
         suffix = "All_Events" if reel_kind == "all_events" else "Highlights"
         out_path = output_dir / f"{safe_name}_{role_label}_{suffix}.mp4"
 
+        total_dur = round(sum(c.duration_sec for c in clips), 3)
+        single_timeout = max(180, int(total_dur))
+        copy_timeout = max(600, len(clips) * 8, int(total_dur * 0.8))
+
         if len(clips) == 1:
             # Single clip: fast stream copy into final highlight file
             cmd = [
@@ -151,7 +149,7 @@ class HighlightStitcher:
                 "+faststart",
                 str(out_path),
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=single_timeout)
             if proc.returncode != 0 or not out_path.exists():
                 raise RuntimeError(f"FFmpeg single-clip copy failed: {proc.stderr.strip()}")
         else:
@@ -182,14 +180,13 @@ class HighlightStitcher:
                     "+faststart",
                     str(out_path),
                 ]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=copy_timeout)
                 if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
                     # Fallback: filter_complex re-encode concat to guarantee seamless frames/audio
-                    self._concat_reencode(clips, out_path, has_audio)
+                    self._concat_reencode(clips, out_path, has_audio, total_dur=total_dur)
             finally:
                 list_file.unlink(missing_ok=True)
 
-        total_dur = round(sum(c.duration_sec for c in clips), 3)
         return HighlightReel(
             reel_id=reel_id,
             player_id=player_id,
@@ -204,7 +201,12 @@ class HighlightStitcher:
         )
 
     @staticmethod
-    def _concat_reencode(clips: Sequence[ExtractedClip], out_path: Path, has_audio: bool) -> None:
+    def _concat_reencode(
+        clips: Sequence[ExtractedClip],
+        out_path: Path,
+        has_audio: bool,
+        total_dur: float = 0.0,
+    ) -> None:
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
         for c in clips:
             cmd.extend(["-i", c.file_path])
@@ -260,6 +262,7 @@ class HighlightStitcher:
                     str(out_path),
                 ]
             )
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        reencode_timeout = max(900, int(total_dur * 3))
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=reencode_timeout)
         if proc.returncode != 0 or not out_path.exists():
             raise RuntimeError(f"FFmpeg reencode concat failed: {proc.stderr.strip()}")

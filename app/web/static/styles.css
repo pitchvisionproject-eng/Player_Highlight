@@ -304,7 +304,46 @@ th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background
   flex-wrap: wrap;
   gap: 12px;
 }
-.generate-footer .btn.primary { flex: 0 0 auto; min-width: 280px; padding: 12px 24px; font-size: 0.96rem; }
+.footer-btns { display: flex; flex-wrap: wrap; gap: 10px; }
+.generate-footer .btn.primary { flex: 0 0 auto; min-width: 240px; padding: 12px 22px; font-size: 0.94rem; }
+.generate-footer .btn.secondary { flex: 0 0 auto; min-width: 200px; padding: 12px 20px; font-size: 0.92rem; }
+
+.quick-select-bar {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.quick-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.event-type-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ev-type-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ev-type-pill input { width: auto; margin: 0; }
+.ev-type-pill.active { border-color: var(--accent); background: rgba(16, 185, 129, 0.14); }
 
 .pill {
   display: inline-block; padding: 3px 9px; border-radius: 999px;

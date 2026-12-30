@@ -94,7 +94,7 @@ def build_event_label(
     elif event_type == EventType.RUN_OUT:
         base = "RUN OUT"
     elif event_type == EventType.MAIDEN_OVER:
-        base = "MAIDEN OVER"
+        base = "WICKET MAIDEN" if sub == "wicket_maiden" else "MAIDEN OVER"
     elif event_type == EventType.OVER_COMPLETED:
         base = "OVER COMPLETED"
     elif event_type == EventType.MILESTONE:
@@ -153,7 +153,12 @@ class _BowlerState:
     maidens: Optional[int]
     over_start_runs: int = 0
     over_start_balls: int = 0
+    over_start_wickets: int = 0
+    over_start_ts: Optional[float] = None
     last_seen_ts: float = 0.0
+    last_active_ts: float = 0.0
+    last_over_number: Optional[int] = None
+    last_over_ball: Optional[str] = None
 
 
 @dataclass
@@ -252,6 +257,7 @@ class ScoreboardEventDetector:
                 rec = self.registry.register_or_update_batter(b, ts)
                 current_batters[rec.player_id] = (rec.canonical_name, b)
 
+            prev_active_bowler_id = state.active_bowler_id
             current_bowler: Optional[tuple[str, str, BowlerStats]] = None
             if reading.bowler is not None:
                 brec = self.registry.register_or_update_bowler(reading.bowler, ts)
@@ -706,6 +712,7 @@ class ScoreboardEventDetector:
                 prev_bow = state.bowlers.get(bpid)
 
                 if prev_bow is None:
+                    over_floor = (curr_oballs // 6) * 6 if (curr_oballs % 6 != 0) else curr_oballs
                     state.bowlers[bpid] = _BowlerState(
                         player_id=bpid,
                         name=bname,
@@ -714,10 +721,18 @@ class ScoreboardEventDetector:
                         wickets=curr_bwkts,
                         maidens=curr_bmaidens,
                         over_start_runs=curr_bruns,
-                        over_start_balls=curr_oballs,
+                        over_start_balls=over_floor,
+                        over_start_wickets=curr_bwkts,
+                        over_start_ts=ts if (curr_oballs % 6 != 0) else None,
                         last_seen_ts=ts,
+                        last_active_ts=ts,
+                        last_over_number=over_number,
+                        last_over_ball=over_ball,
                     )
                 else:
+                    switched_from_other_bowler = bool(
+                        prev_active_bowler_id is not None and prev_active_bowler_id != bpid
+                    )
                     w_delta = curr_bwkts - prev_bow.wickets if bow_stats.wickets is not None else 0
                     r_delta = curr_bruns - prev_bow.runs_conceded if bow_stats.runs_conceded is not None else 0
                     o_delta = curr_oballs - prev_bow.overs_balls if bow_stats.overs_balls is not None else 0
@@ -726,6 +741,19 @@ class ScoreboardEventDetector:
                         if (curr_bmaidens is not None and prev_bow.maidens is not None)
                         else 0
                     )
+
+                    # Latch the start timestamp of a new over on the first active ball (.1 - .5)
+                    if bow_stats.overs_balls is not None and curr_oballs >= prev_bow.overs_balls and curr_oballs % 6 != 0:
+                        curr_over_floor = (curr_oballs // 6) * 6
+                        if curr_over_floor > prev_bow.over_start_balls:
+                            # If an entire over was skipped without seeing .0, resync baselines safely
+                            if curr_over_floor - prev_bow.over_start_balls >= 6:
+                                prev_bow.over_start_balls = curr_over_floor
+                                prev_bow.over_start_runs = curr_bruns
+                                prev_bow.over_start_wickets = curr_bwkts
+                            prev_bow.over_start_ts = ts
+                        elif prev_bow.over_start_ts is None:
+                            prev_bow.over_start_ts = ts
 
                     if 0 < w_delta <= 2:
                         bowler_wicket_credited_now = True
@@ -806,7 +834,7 @@ class ScoreboardEventDetector:
                                 )
                             )
 
-                    # Maiden over detection
+                    # Maiden over detection (strictly validates exactly 6 legal balls & 0 runs)
                     maiden_detected = False
                     if m_delta == 1:
                         maiden_detected = True
@@ -814,30 +842,71 @@ class ScoreboardEventDetector:
                         o_delta > 0
                         and curr_oballs > prev_bow.overs_balls
                         and curr_oballs % 6 == 0
-                        and (curr_oballs - prev_bow.over_start_balls) >= 6
+                        and (curr_oballs - prev_bow.over_start_balls) == 6
                         and (curr_bruns - prev_bow.over_start_runs) == 0
                     ):
                         maiden_detected = True
 
                     if maiden_detected:
+                        # If the scoreboard just switched from ANOTHER bowler (or after an over gap > 90s),
+                        # this bowler's maiden actually finished earlier — back-anchor to their real over end!
+                        gap_sec = ts - prev_bow.last_active_ts if prev_bow.last_active_ts > 0 else 0.0
+                        is_back_anchored = bool(
+                            prev_bow.last_active_ts > 0
+                            and (switched_from_other_bowler or gap_sec > 90.0)
+                        )
+                        maiden_end_ts = prev_bow.last_active_ts if is_back_anchored else ts
+                        over_wkts = max(0, curr_bwkts - prev_bow.over_start_wickets)
+                        is_wicket_maiden = over_wkts > 0
+                        m_subtype = "wicket_maiden" if is_wicket_maiden else "maiden_over"
+                        m_over_num = (
+                            prev_bow.last_over_number
+                            if (is_back_anchored and prev_bow.last_over_number is not None)
+                            else over_number
+                        )
+                        m_over_ball = (
+                            f"{m_over_num}.0"
+                            if (is_back_anchored and m_over_num is not None)
+                            else over_ball
+                        )
+                        m_desc = (
+                            f"Wicket maiden ({over_wkts}W-0R) completed by {bname}"
+                            if is_wicket_maiden
+                            else f"Maiden over (0R) completed by {bname}"
+                        )
                         events.append(
                             self._make_event(
                                 event_type=EventType.MAIDEN_OVER,
                                 category=HighlightCategory.BOWLER,
                                 primary_id=bpid,
                                 primary_name=bname,
-                                ts=ts,
-                                over_number=over_number,
-                                over_ball=over_ball,
-                                event_subtype="maiden_over",
-                                balls_delta=max(0, o_delta),
-                                description=f"Maiden over completed by {bname}",
+                                ts=maiden_end_ts,
+                                over_number=m_over_num,
+                                over_ball=m_over_ball,
+                                event_subtype=m_subtype,
+                                balls_delta=6,
+                                wickets_delta=over_wkts,
+                                description=m_desc,
                                 confidence=min(1.0, reading.confidence * 0.9),
-                                before_summary={"overs_balls": prev_bow.over_start_balls, "runs": prev_bow.over_start_runs},
-                                after_summary={"overs_balls": curr_oballs, "runs": curr_bruns},
+                                before_summary={
+                                    "overs_balls": prev_bow.over_start_balls,
+                                    "runs": prev_bow.over_start_runs,
+                                    "wickets": prev_bow.over_start_wickets,
+                                },
+                                after_summary={
+                                    "overs_balls": curr_oballs,
+                                    "runs": curr_bruns,
+                                    "wickets": curr_bwkts,
+                                    "over_wickets": over_wkts,
+                                },
                             )
                         )
-                    elif o_delta > 0 and curr_oballs > prev_bow.overs_balls and curr_oballs % 6 == 0:
+                    elif (
+                        o_delta > 0
+                        and curr_oballs > prev_bow.overs_balls
+                        and curr_oballs % 6 == 0
+                        and not switched_from_other_bowler
+                    ):
                         events.append(
                             self._make_event(
                                 event_type=EventType.OVER_COMPLETED,
@@ -856,8 +925,14 @@ class ScoreboardEventDetector:
                         )
 
                     # Ensure EVERY ball of the bowler's over is captured even when batter card didn't emit an event
+                    # (Never emit a bogus ball on a pre-loaded incoming-bowler break frame at .0!)
+                    gap_since_active = ts - prev_bow.last_active_ts if prev_bow.last_active_ts > 0 else 0.0
+                    is_preloaded_bowler_break = bool(
+                        curr_oballs % 6 == 0 and (switched_from_other_bowler or gap_since_active > 90.0)
+                    )
                     if (
-                        o_delta > 0
+                        not is_preloaded_bowler_break
+                        and o_delta > 0
                         and w_delta == 0
                         and team_wkts_delta == 0
                         and not batter_event_emitted_this_reading
@@ -885,7 +960,8 @@ class ScoreboardEventDetector:
                             )
                         )
                     elif (
-                        0 < r_delta <= 6
+                        not is_preloaded_bowler_break
+                        and 0 < r_delta <= 6
                         and o_delta > 0
                         and w_delta == 0
                         and team_wkts_delta == 0
@@ -918,13 +994,45 @@ class ScoreboardEventDetector:
                             )
                         )
 
+                    # Track the true end of this bowler's active over BEFORE mutating prev_bow
+                    # (ignore incoming-bowler pre-load breaks and impossible run spikes > team_runs or +24/ball!)
+                    impossible_team_runs = (
+                        reading.team_runs is not None and curr_bruns > reading.team_runs + 2
+                    )
+                    has_sane_runs = (
+                        bow_stats.runs_conceded is None
+                        or (not impossible_team_runs and (0 <= r_delta <= 24 or prev_bow.runs_conceded > (reading.team_runs or 9999)))
+                    )
+                    is_active_ball = bool(
+                        not is_preloaded_bowler_break
+                        and bow_stats.overs_balls is not None
+                        and curr_oballs >= prev_bow.overs_balls
+                        and has_sane_runs
+                        and (curr_oballs % 6 != 0 or (prev_bow.last_active_ts > 0 and gap_since_active <= 90.0))
+                    )
+                    if is_active_ball:
+                        prev_bow.last_active_ts = ts
+                        if over_number is not None and (
+                            prev_bow.last_over_number is None
+                            or abs(over_number - prev_bow.last_over_number) <= 20
+                        ):
+                            prev_bow.last_over_number = over_number
+                            prev_bow.last_over_ball = over_ball
+
                     if curr_oballs > prev_bow.overs_balls and curr_oballs % 6 == 0:
                         prev_bow.over_start_balls = curr_oballs
                         prev_bow.over_start_runs = curr_bruns
+                        prev_bow.over_start_wickets = curr_bwkts
+                        prev_bow.over_start_ts = None
 
                     if bow_stats.overs_balls is not None and curr_oballs >= prev_bow.overs_balls:
                         prev_bow.overs_balls = curr_oballs
-                    if bow_stats.runs_conceded is not None and curr_bruns >= prev_bow.runs_conceded:
+                    if (
+                        bow_stats.runs_conceded is not None
+                        and not impossible_team_runs
+                        and curr_bruns >= prev_bow.runs_conceded
+                        and (curr_bruns - prev_bow.runs_conceded <= 36)
+                    ):
                         prev_bow.runs_conceded = curr_bruns
                     if bow_stats.wickets is not None and curr_bwkts >= prev_bow.wickets:
                         prev_bow.wickets = curr_bwkts
@@ -1516,6 +1624,13 @@ def filter_events_for_target_player(
             if ev.category == HighlightCategory.BOWLER and ev.primary_player_id == player_id:
                 selected.append(ev)
             elif ev.secondary_player_id == player_id:
+                # Exclude batter-only personal milestones (50/100/150/200) from a bowler's events!
+                if ev.category == HighlightCategory.BATTER and ev.event_type in (
+                    EventType.HALF_CENTURY,
+                    EventType.CENTURY,
+                    EventType.MILESTONE,
+                ):
+                    continue
                 selected.append(ev)
         return selected, None
 
@@ -1581,19 +1696,12 @@ def filter_events_for_target_player(
 def is_broadcast_highlight_event(ev: CricketEvent, role: HighlightCategory) -> bool:
     """Return True if this event belongs in the curated Highlights-Only reel (vs All-Events reel).
 
-    Based on standard cricket broadcast highlight curation:
+    - BOWLER Highlights: WICKETS ONLY (no entry, no exit, no maidens, no separate milestone clips).
+      All overs, balls, extras, and maiden overs remain in the bowler's All-Events reel.
     - BATTER Highlights: Opening/Entry, 4s, 6s, 4+ run plays, Milestones (50/100/150/200), Dismissal (Out).
-    - BOWLER Highlights: Spell Start, Wickets (Caught/Bowled/LBW/Stumped/Hit Wicket), Run-Outs,
-      Maiden Overs, Wicket Haul Milestones (3W/4W/5W).
     """
     if role == HighlightCategory.BOWLER:
-        return ev.event_type in (
-            EventType.PLAYER_ENTRY,
-            EventType.WICKET,
-            EventType.RUN_OUT,
-            EventType.MAIDEN_OVER,
-            EventType.MILESTONE,
-        )
+        return ev.event_type == EventType.WICKET
     # Batter highlight curation
     if ev.event_type in (
         EventType.PLAYER_ENTRY,

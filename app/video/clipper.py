@@ -35,7 +35,7 @@ _ALL_BATTER_EVENTS = {
     EventType.RUNS,
     EventType.MILESTONE,
 }
-_BOWLER_HIGHLIGHT_EVENTS = {EventType.WICKET, EventType.MAIDEN_OVER, EventType.MILESTONE}
+_BOWLER_HIGHLIGHT_EVENTS = {EventType.WICKET}
 _EVENT_PRIORITY = {
     EventType.CENTURY: 100,
     EventType.HALF_CENTURY: 95,
@@ -99,6 +99,39 @@ def _build_drawtext_filter(ev: CricketEvent, player_name: str) -> Optional[str]:
         "x=28:y=24:fontsize=28:fontcolor=white:"
         "box=1:boxcolor=0x0b1220@0.78:boxborderw=10"
     )
+
+
+_BOWLER_EVENT_PRIORITY = {
+    EventType.WICKET: 100,
+    EventType.MILESTONE: 95,
+    EventType.RUN_OUT: 92,
+    EventType.MAIDEN_OVER: 85,
+    EventType.SIX: 72,
+    EventType.FOUR: 70,
+    EventType.PLAYER_ENTRY: 65,
+    EventType.EXTRAS: 50,
+    EventType.RUNS: 40,
+    EventType.BALL_FACED: 20,
+    EventType.OVER_COMPLETED: 15,
+    EventType.CENTURY: 10,
+    EventType.HALF_CENTURY: 10,
+}
+
+
+def _priority_for_role(ev_type: EventType, role: HighlightCategory) -> int:
+    if role == HighlightCategory.BOWLER:
+        return _BOWLER_EVENT_PRIORITY.get(ev_type, 0)
+    return _EVENT_PRIORITY.get(ev_type, 0)
+
+
+def _merge_unique_labels(label_a: str, label_b: str) -> str:
+    parts: list[str] = []
+    for raw in (label_a, label_b):
+        for piece in (raw or "").split(" + "):
+            p = piece.strip()
+            if p and p not in parts:
+                parts.append(p)
+    return " + ".join(parts)
 
 
 class ParallelVideoClipper:
@@ -301,7 +334,7 @@ class ParallelVideoClipper:
                 t[3].value,
                 t[4],
                 t[0].scoreboard_change_ts,
-                -_EVENT_PRIORITY.get(t[0].event_type, 0),
+                -_priority_for_role(t[0].event_type, t[3]),
             ),
         )
         kept: list[tuple[CricketEvent, str, str, HighlightCategory, int]] = []
@@ -321,18 +354,14 @@ class ParallelVideoClipper:
                     break
             if dup_idx is not None:
                 prev_ev, prev_pid, prev_pname, prev_role, prev_j = kept[dup_idx]
-                # Preserve both labels if e.g. FOUR and HALF-CENTURY happen on the exact same delivery
-                l1 = (prev_ev.label or "").strip()
-                l2 = (ev.label or "").strip()
-                if l2 and l2 not in l1:
-                    merged_lbl = f"{l2} + {l1}" if l1 else l2
-                    kept[dup_idx] = (
-                        prev_ev.model_copy(update={"label": merged_lbl}),
-                        prev_pid,
-                        prev_pname,
-                        prev_role,
-                        prev_j,
-                    )
+                merged_lbl = _merge_unique_labels(prev_ev.label or "", ev.label or "")
+                kept[dup_idx] = (
+                    prev_ev.model_copy(update={"label": merged_lbl}),
+                    prev_pid,
+                    prev_pname,
+                    prev_role,
+                    prev_j,
+                )
             else:
                 kept.append(item)
         return kept
@@ -441,7 +470,8 @@ class ParallelVideoClipper:
             cmd.extend(["-an"])
 
         cmd.append(str(out_path))
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        ff_timeout = max(180, int(dur * 3))
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=ff_timeout)
         if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
             raise RuntimeError(f"FFmpeg clip failed ({proc.returncode}): {proc.stderr.strip()}")
 

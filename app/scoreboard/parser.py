@@ -207,8 +207,11 @@ _STOPWORDS = {
     "NEXT", "LAST", "WIN", "SRI", "LANKA", "INDIA",
     "PRE", "TOSS", "NVPLAY", "PLAY", "RESUME", "PLAXIU", "FOUNDED", "ILLTS", "ELTRS", "TX",
     "CLUB", "CRICKET", "MOTUS", "TRUCK", "VAN", "FLITWICK", "POTTERS", "BAR", "EST",
+    "CLUS", "CLUO", "CLUD", "CHUB", "CLHUB", "POWEREDBY",
     "ALL", "DLLERS", "WPLA", "UPB", "AEA",
 }
+
+_CLUB_BADGE_WORDS = ("CLUB", "CRICKET", "FLITWICK", "POTTERS", "FOUNDED")
 
 
 def overs_to_balls(overs: Optional[float]) -> Optional[int]:
@@ -250,9 +253,15 @@ def _is_valid_player_name(name: str) -> bool:
     tokens = [t for t in name.split() if t]
     if not tokens:
         return False
-    # Reject club/team banners like "POTTERS BAR CC" or "FLITWICK CRICKET CLUB"
+    # Reject club/team banners like "POTTERS BAR CC" or "FLITWICK CRICKET CLUB" (and OCR variants like CLUS/ELITWICK/FOURDED)
     if any(t in {"CC", "CLUB", "CRICKET", "ACADEMY", "XI", "COUNTY", "REMAINING", "RATE", "MINS", "EXTRAS", "WICKET", "OVERS"} for t in tokens):
         return False
+    for t in tokens:
+        if len(t) >= 4:
+            for bw in _CLUB_BADGE_WORDS:
+                thresh = 0.75 if len(bw) <= 5 else 0.72
+                if SequenceMatcher(None, t, bw).ratio() >= thresh:
+                    return False
     if all(t in _STOPWORDS for t in tokens):
         return False
     if any(t in _STOPWORDS for t in tokens) and len(tokens) <= 2:
@@ -748,10 +757,20 @@ class ScoreboardParser:
                         b_overs = float(m_wr.group(3))
 
                     # Recover runs + overs when OCR drops space and decimal (e.g. 1-3652 -> 36 runs, 5.2 ov)
+                    # OR drops space before a 2-digit integer over (e.g. 5-3619 -> 36 runs, 19.0 ov)!
                     if b_overs is None and runs_conc > 200 and len(r_raw) >= 3:
-                        if len(r_raw) == 4 and int(r_raw[-1]) <= 5:
-                            b_overs = float(f"{int(r_raw[-2])}.{int(r_raw[-1])}")
-                            runs_conc = int(r_raw[:-2])
+                        if len(r_raw) == 4:
+                            cand_runs = int(r_raw[:-2])
+                            cand_int_ov = int(r_raw[-2:])
+                            if int(r_raw[-1]) > 5 and cand_int_ov <= 50:
+                                b_overs = float(cand_int_ov)
+                                runs_conc = cand_runs
+                            elif int(r_raw[-2]) > 5 and cand_int_ov <= 50:
+                                b_overs = float(cand_int_ov)
+                                runs_conc = cand_runs
+                            elif int(r_raw[-1]) <= 5 and int(r_raw[-2]) <= 5:
+                                b_overs = float(f"{int(r_raw[-2])}.{int(r_raw[-1])}")
+                                runs_conc = cand_runs
                         elif len(r_raw) == 3:
                             if int(r_raw[-1]) <= 5 and int(r_raw[:-2]) <= 15 and int(r_raw[-2]) <= 5:
                                 b_overs = float(f"{int(r_raw[-2])}.{int(r_raw[-1])}")

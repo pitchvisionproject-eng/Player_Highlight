@@ -496,3 +496,230 @@ def test_coarse_window_merging() -> None:
 
     merged = _merge_time_windows([(100.0, 180.0), (190.0, 260.0), (600.0, 680.0)])
     assert merged == [(100.0, 260.0), (600.0, 680.0)]
+
+
+def test_bowler_5th_wicket_not_overwritten_by_batter_half_century() -> None:
+    from app.models import CricketEvent
+    from app.video.clipper import ParallelVideoClipper
+
+    # Reproduces real job_326c01fabb @ 59.1 (18767s): SINGLE + HALF_CENTURY + WICKET + 5-WICKET HAUL
+    ev_run = CricketEvent(
+        event_id="e_run", event_type=EventType.RUNS, category=HighlightCategory.BATTER,
+        primary_player_id="bat1", primary_player_name="BATTER", secondary_player_id="bow1",
+        secondary_player_name="WALALLAWITA", scoreboard_change_ts=18767.0,
+        delivery_start_ts=18757.0, delivery_end_ts=18768.0, label="SINGLE (1) + HALF-CENTURY (50)",
+    )
+    ev_50 = CricketEvent(
+        event_id="e_50", event_type=EventType.HALF_CENTURY, category=HighlightCategory.BATTER,
+        primary_player_id="bat1", primary_player_name="BATTER", secondary_player_id="bow1",
+        secondary_player_name="WALALLAWITA", scoreboard_change_ts=18767.0,
+        delivery_start_ts=18757.0, delivery_end_ts=18768.0, label="HALF-CENTURY (50)",
+    )
+    ev_wkt = CricketEvent(
+        event_id="e_wkt", event_type=EventType.WICKET, category=HighlightCategory.BOWLER,
+        primary_player_id="bow1", primary_player_name="WALALLAWITA",
+        scoreboard_change_ts=18767.0, delivery_start_ts=18757.0, delivery_end_ts=18768.0, label="WICKET",
+    )
+    ev_5w = CricketEvent(
+        event_id="e_5w", event_type=EventType.MILESTONE, category=HighlightCategory.BOWLER,
+        primary_player_id="bow1", primary_player_name="WALALLAWITA",
+        scoreboard_change_ts=18767.0, delivery_start_ts=18757.0, delivery_end_ts=18768.0, label="5-WICKET HAUL",
+    )
+
+    # 1. filter_events_for_target_player MUST exclude batter's HALF_CENTURY from bowler's events!
+    filtered, _ = filter_events_for_target_player([ev_run, ev_50, ev_wkt, ev_5w], "bow1", HighlightCategory.BOWLER)
+    assert all(e.event_type != EventType.HALF_CENTURY for e in filtered)
+    assert any(e.event_type == EventType.WICKET for e in filtered)
+
+    # 2. Role-aware dedupe MUST keep WICKET as the primary event type and merge 5-WICKET HAUL cleanly
+    raw = [(ev, "bow1", "WALALLAWITA", HighlightCategory.BOWLER, 1) for ev in filtered]
+    kept = ParallelVideoClipper._dedupe_overlapping_tasks(raw)
+    assert len(kept) == 1
+    assert kept[0][0].event_type == EventType.WICKET
+    assert "WICKET" in kept[0][0].label
+    assert "5-WICKET HAUL" in kept[0][0].label
+    assert kept[0][0].label.count("HALF-CENTURY") <= 1
+
+
+def test_maiden_over_back_anchors_to_real_over_and_detects_wicket_maiden(tmp_path: Path) -> None:
+    from app.events.timestamp_locator import DeliveryTimestampLocator
+
+    # Reproduces real WALALLAWITA Ov 40 (pre-loaded at 41.0 break after CHAPMAN, plus garbled 12.5/165 spike!)
+    # and Ov 50 (wicket maiden) — MUST produce compact single-event Pre+Post clips (~11s), NOT 4-minute overs!
+    readings = [
+        make_reading(15380.0, 106, 6, 39.0, [("BAT1", 10, 18), ("BAT2", 4, 8)], ("WALALLAWITA", 12.0, 25, 3)),
+        make_reading(15404.0, 106, 6, 39.1, [("BAT1", 10, 19), ("BAT2", 4, 8)], ("WALALLAWITA", 12.1, 25, 3)),
+        make_reading(15460.0, 106, 6, 39.4, [("BAT1", 10, 22), ("BAT2", 4, 8)], ("WALALLAWITA", 12.4, 25, 3)),
+        # OCR drops bowler overs on final ball 40.0
+        make_reading(15489.0, 106, 6, 40.0, [("BAT1", 10, 24), ("BAT2", 4, 8)], ("WALALLAWITA", None, 25, 3)),
+        # Even if CHAPMAN's over was skipped by coarse windows AND a garbled spike (12.5, 165R) slipped in
+        # right before 41.0 break, back-anchoring MUST still ignore the 15695s break frame!
+        make_reading(15691.0, 111, 6, 41.0, [("BAT1", 14, 28), ("BAT2", 5, 9)], ("WALALLAWITA", 12.5, 165, 3)),
+        make_reading(15695.0, 111, 6, 41.0, [("BAT1", 14, 28), ("BAT2", 5, 9)], ("WALALLAWITA", 13.0, 25, 3)),
+        # Over 42 by WALALLAWITA (2 runs conceded -> NOT a maiden)
+        make_reading(15720.0, 113, 6, 41.2, [("BAT1", 16, 30), ("BAT2", 5, 9)], ("WALALLAWITA", 13.2, 27, 3)),
+        # Real Ov 50 (14.0 -> 15.0) WICKET MAIDEN!
+        make_reading(16860.0, 133, 6, 49.0, [("BAT1", 20, 40), ("BAT2", 11, 29)], ("WALALLAWITA", 14.0, 27, 3)),
+        make_reading(16890.0, 133, 6, 49.1, [("BAT1", 20, 40), ("BAT2", 11, 30)], ("WALALLAWITA", 14.1, 27, 3)),
+        make_reading(16924.0, 133, 7, 49.3, [("BAT1", 20, 40), ("BAT2", 11, 32)], ("WALALLAWITA", 14.3, 27, 4)),
+        make_reading(17050.0, 133, 7, 49.4, [("BAT1", 20, 40), ("BAT3", 0, 1)], ("WALALLAWITA", 14.4, 27, 4)),
+        make_reading(17065.0, 133, 7, 50.0, [("BAT1", 20, 40), ("BAT3", 0, 3)], ("WALALLAWITA", 15.0, 27, 4)),
+    ]
+
+    det = ScoreboardEventDetector(config=EventDetectionConfig(pre_event_sec=6.0, post_event_sec=5.0))
+    events = det.detect_events(readings)
+    wala = next(p for p in det.registry.get_all() if p.canonical_name == "WALALLAWITA")
+    selected, _ = filter_events_for_target_player(events, wala.player_id, HighlightCategory.BOWLER)
+
+    maidens = [e for e in selected if e.event_type == EventType.MAIDEN_OVER]
+    assert len(maidens) == 2
+
+    # 1. Ov 40 MUST be back-anchored to WALALLAWITA's real over (NOT 15695s break!), and ONLY 11s long!
+    m1 = maidens[0]
+    assert m1.label == "MAIDEN OVER"
+    assert m1.over_number == 40
+    assert m1.scoreboard_change_ts == 15460.0
+    assert m1.delivery_end_ts - m1.delivery_start_ts == 11.0
+    assert not any(e.event_type == EventType.BALL_FACED and abs(e.scoreboard_change_ts - 15695.0) < 1.0 for e in selected)
+
+    # 2. Ov 50 MUST be labeled WICKET MAIDEN and ONLY 11s long (end-of-over highlight clip)!
+    m2 = maidens[1]
+    assert m2.label == "WICKET MAIDEN"
+    assert m2.event_subtype == "wicket_maiden"
+    assert m2.wickets_delta == 1
+    assert m2.over_number == 50
+    assert m2.scoreboard_change_ts == 17065.0
+    assert m2.delivery_end_ts - m2.delivery_start_ts == 11.0
+
+    # 3. DeliveryTimestampLocator also keeps maiden clips compact (NOT 4-minute full overs)
+    locator = DeliveryTimestampLocator(EventDetectionConfig(pre_event_sec=6.0, post_event_sec=5.0))
+    refined = locator.refine_events(str(tmp_path / "missing.mp4"), maidens, video_duration_sec=20000.0)
+    assert refined[0].delivery_end_ts - refined[0].delivery_start_ts <= 18.0
+    assert refined[1].delivery_end_ts - refined[1].delivery_start_ts <= 18.0
+
+
+def test_maiden_over_not_fabricated_across_skipped_overs() -> None:
+    # Bowler jumps straight from 0.0 (0 runs) to 2.0 (0 runs) — 12 balls elapsed, NOT a confirmed 6-ball maiden!
+    readings = [
+        make_reading(0.0, 10, 0, 1.0, [("BAT1", 6, 4)], ("BUMRAH", 0.0, 0, 0)),
+        make_reading(200.0, 10, 0, 3.0, [("BAT1", 6, 16)], ("BUMRAH", 2.0, 0, 0)),
+    ]
+    det = ScoreboardEventDetector()
+    events = det.detect_events(readings)
+    assert not any(e.event_type == EventType.MAIDEN_OVER for e in events)
+
+
+def test_bowler_highlights_only_wickets_while_all_events_keeps_every_ball_and_maiden(tmp_path: Path) -> None:
+    from app.events.detector import is_broadcast_highlight_event
+    from app.models import CricketEvent, ExtractedClip
+    from app.video.stitcher import HighlightStitcher
+
+    vid = tmp_path / "bowler_dual.mp4"
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    w = cv2.VideoWriter(str(vid), fourcc, 6.0, (320, 180))
+    for _ in range(18):
+        w.write(np.full((180, 320, 3), (40, 100, 40), dtype=np.uint8))
+    w.release()
+
+    events = [
+        CricketEvent(
+            event_id="b1", event_type=EventType.PLAYER_ENTRY, category=HighlightCategory.BOWLER,
+            primary_player_id="bw1", primary_player_name="WALALLAWITA",
+            scoreboard_change_ts=1.0, delivery_start_ts=0.0, delivery_end_ts=2.0, label="SPELL START",
+        ),
+        CricketEvent(
+            event_id="b2", event_type=EventType.BALL_FACED, category=HighlightCategory.BOWLER,
+            primary_player_id="bw1", primary_player_name="WALALLAWITA",
+            scoreboard_change_ts=3.0, delivery_start_ts=2.0, delivery_end_ts=4.0, label="DOT BALL (0)",
+        ),
+        CricketEvent(
+            event_id="b3", event_type=EventType.MAIDEN_OVER, category=HighlightCategory.BOWLER,
+            primary_player_id="bw1", primary_player_name="WALALLAWITA",
+            scoreboard_change_ts=5.0, delivery_start_ts=4.0, delivery_end_ts=6.0, label="MAIDEN OVER",
+        ),
+        CricketEvent(
+            event_id="b4", event_type=EventType.WICKET, category=HighlightCategory.BOWLER,
+            primary_player_id="bw1", primary_player_name="WALALLAWITA",
+            scoreboard_change_ts=7.0, delivery_start_ts=6.0, delivery_end_ts=8.0, label="WICKET",
+        ),
+        CricketEvent(
+            event_id="b5", event_type=EventType.MILESTONE, category=HighlightCategory.BOWLER,
+            primary_player_id="bw1", primary_player_name="WALALLAWITA",
+            scoreboard_change_ts=7.5, delivery_start_ts=6.5, delivery_end_ts=8.5, label="5-WICKET HAUL",
+        ),
+        CricketEvent(
+            event_id="b6", event_type=EventType.RUN_OUT, category=HighlightCategory.BATTER,
+            primary_player_id="bt1", primary_player_name="BATTER",
+            secondary_player_id="bw1", secondary_player_name="WALALLAWITA",
+            scoreboard_change_ts=9.0, delivery_start_ts=8.0, delivery_end_ts=10.0, label="RUN OUT",
+        ),
+    ]
+
+    # Bowler Highlights Only = STRICTLY WICKETS ONLY (no entry, no exit, no maiden, no milestone, no run-out)
+    assert [e.event_id for e in events if is_broadcast_highlight_event(e, HighlightCategory.BOWLER)] == ["b4"]
+    # Batter logic remains unchanged (entry + run_out are still highlights for batter)
+    assert is_broadcast_highlight_event(
+        events[0].model_copy(update={"category": HighlightCategory.BATTER}), HighlightCategory.BATTER
+    ) is True
+    assert is_broadcast_highlight_event(events[5], HighlightCategory.BATTER) is True
+
+    clips = [
+        ExtractedClip(
+            clip_id=f"c_{ev.event_id}", event_id=ev.event_id, player_id="bw1", player_name="WALALLAWITA",
+            role=HighlightCategory.BOWLER, event_type=ev.event_type, label=ev.label,
+            start_ts=ev.delivery_start_ts, end_ts=ev.delivery_end_ts, duration_sec=2.0,
+            file_path=str(vid), journey_order=0 if ev.event_type == EventType.PLAYER_ENTRY else 1,
+        )
+        for ev in events
+    ]
+    reels = HighlightStitcher().stitch_all(
+        clips=clips, output_dir=tmp_path / "bowler_out", has_audio=False, generate_both_reels=True, events=events,
+    )
+    by_kind = {r.reel_kind: r for r in reels}
+    assert by_kind["all_events"].clip_count == 6
+    assert by_kind["highlights_only"].clip_count == 1
+    assert by_kind["highlights_only"].clip_ids == ["c_b4"]
+
+
+def test_glued_bowler_integer_overs_and_club_crest_ocr_rejection() -> None:
+    from app.scoreboard.ocr_engine import OCRToken
+    from app.scoreboard.parser import ScoreboardParser
+
+    parser = ScoreboardParser()
+    # Reproduces real frame @18490s (05:08:10): WALALLAWIT5-3619 + Potters Bar club crest OCR noise
+    tokens = [
+        OCRToken(text="161/9", confidence=0.98, x1=100, y1=16, x2=180, y2=50),
+        OCRToken(text="58", confidence=0.96, x1=115, y1=58, x2=160, y2=84),
+        OCRToken(text="PHILLIPS", confidence=0.95, x1=260, y1=20, x2=390, y2=48),
+        OCRToken(text="317", confidence=0.93, x1=400, y1=20, x2=445, y2=48),
+        OCRToken(text="MOUGHAL", confidence=0.95, x1=490, y1=20, x2=620, y2=48),
+        OCRToken(text="4788", confidence=0.93, x1=630, y1=20, x2=690, y2=48),
+        OCRToken(text="WALALLAWIT5-3619", confidence=0.94, x1=740, y1=20, x2=940, y2=48),
+        OCRToken(text="CLUS", confidence=0.70, x1=980, y1=20, x2=1040, y2=48),
+        OCRToken(text="5 9", confidence=0.70, x1=1050, y1=20, x2=1090, y2=48),
+        OCRToken(text="ELITWICK", confidence=0.70, x1=1100, y1=20, x2=1200, y2=48),
+        OCRToken(text="6 8", confidence=0.70, x1=1210, y1=20, x2=1250, y2=48),
+        OCRToken(text="FOURDED", confidence=0.70, x1=1100, y1=56, x2=1200, y2=80),
+        OCRToken(text="18 62", confidence=0.70, x1=1210, y1=56, x2=1260, y2=80),
+    ]
+    rd = parser.parse(tokens, timestamp_sec=18490.0)
+    assert rd.bowler is not None
+    assert rd.bowler.name == "WALALLAWIT"
+    assert rd.bowler.wickets == 5
+    assert rd.bowler.runs_conceded == 36
+    assert rd.bowler.overs == 19.0
+    assert rd.bowler.overs_balls == 114
+
+    batter_names = {b.name for b in rd.batters}
+    assert "PHILLIPS" in batter_names and "MOUGHAL" in batter_names
+    assert not any(bad in batter_names for bad in ("CLUS", "CLUO", "CLUD", "ELITWICK", "FOURDED"))
+
+    # Full sequence: real 5th wicket MUST fire at 18490s (PHILLIPS out), NOT 18767s (Moughal 50)!
+    r_prev = make_reading(18470.0, 161, 8, 57.4, [("PHILLIPS", 3, 15), ("MOUGHAL", 47, 88)], ("WALALLAWIT", 18.4, 36, 4))
+    r_after = make_reading(18767.0, 165, 9, 59.1, [("PALMER", 1, 4), ("MOUGHAL", 50, 91)], ("WALALLAWIT", 19.1, 37, 5))
+    det = ScoreboardEventDetector()
+    events = det.detect_events([r_prev, rd, r_after])
+    wkts = [e for e in events if e.event_type == EventType.WICKET]
+    assert len(wkts) == 1
+    assert wkts[0].scoreboard_change_ts == 18490.0
+    assert wkts[0].over_number == 58

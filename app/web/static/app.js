@@ -307,11 +307,12 @@ document.getElementById("cancelBtn").addEventListener("click", async () => {
   }
 });
 
-document.getElementById("regenBtn").addEventListener("click", async () => {
+async function submitGenerate(forceBothMode) {
   if (!currentJobId || !currentJob) return;
   showError(null);
 
-  const btn = document.getElementById("regenBtn");
+  const btn = forceBothMode ? document.getElementById("regenBtn") : document.getElementById("combineSelectedBtn");
+  const origTxt = btn.textContent;
   const selected_event_ids = [];
   const event_overrides = [];
   for (const ev of currentJob.events || []) {
@@ -325,7 +326,7 @@ document.getElementById("regenBtn").addEventListener("click", async () => {
     });
   }
   if (!selected_event_ids.length) {
-    showError("Please keep at least one clip checked before combining.");
+    showError("Please check at least one clip before combining.");
     return;
   }
 
@@ -333,6 +334,7 @@ document.getElementById("regenBtn").addEventListener("click", async () => {
   const selected_player_ids = currentJob.target_player_id
     ? [currentJob.target_player_id]
     : (currentJob.selected_player_ids || []);
+  const bothFlag = forceBothMode ? document.getElementById("generateBothChk").checked : false;
 
   btn.disabled = true;
   btn.textContent = "Combining clips...";
@@ -347,7 +349,7 @@ document.getElementById("regenBtn").addEventListener("click", async () => {
         event_overrides,
         include_player_journey: true,
         burn_labels: document.getElementById("burnLabelsChk").checked,
-        generate_both_reels: document.getElementById("generateBothChk").checked,
+        generate_both_reels: bothFlag,
       }),
     });
     const data = await res.json();
@@ -357,9 +359,95 @@ document.getElementById("regenBtn").addEventListener("click", async () => {
     showError(err.message || String(err));
   } finally {
     btn.disabled = false;
-    btn.textContent = "Combine All Clips & Generate Highlight";
+    btn.textContent = origTxt;
   }
+}
+
+document.getElementById("regenBtn").addEventListener("click", () => submitGenerate(true));
+document.getElementById("combineSelectedBtn").addEventListener("click", () => submitGenerate(false));
+
+function applySelectionPredicate(pred) {
+  if (!currentJob) return;
+  for (const ev of currentJob.events || []) {
+    if (pieceStateByEventId[ev.event_id]) {
+      pieceStateByEventId[ev.event_id].selected = Boolean(pred(ev));
+    }
+  }
+  renderEventTypePills(currentJob);
+  renderEvents(currentJob);
+}
+
+document.getElementById("qsAllBtn").addEventListener("click", () => applySelectionPredicate(() => true));
+document.getElementById("qsNoneBtn").addEventListener("click", () => applySelectionPredicate(() => false));
+document.getElementById("qsWicketsBtn").addEventListener("click", () =>
+  applySelectionPredicate((ev) => ev.event_type === "wicket" || ev.event_type === "run_out")
+);
+document.getElementById("qsWicketsMaidensBtn").addEventListener("click", () =>
+  applySelectionPredicate((ev) => ["wicket", "run_out", "maiden_over", "milestone"].includes(ev.event_type))
+);
+document.getElementById("qsBoundariesBtn").addEventListener("click", () =>
+  applySelectionPredicate((ev) => ["four", "six", "half_century", "century", "milestone"].includes(ev.event_type))
+);
+document.getElementById("qsVisibleBtn").addEventListener("click", () => {
+  if (!currentJob) return;
+  const visibleIds = new Set(Array.from(document.querySelectorAll(".ev-piece-chk")).map((c) => c.dataset.eventId));
+  applySelectionPredicate((ev) => visibleIds.has(ev.event_id));
 });
+
+function renderEventTypePills(job) {
+  const wrap = document.getElementById("eventTypePills");
+  if (!wrap) return;
+  const events = job.events || [];
+  if (!events.length) {
+    wrap.innerHTML = "";
+    return;
+  }
+  const counts = {};
+  const selectedCounts = {};
+  for (const ev of events) {
+    const key = ev.event_type;
+    counts[key] = (counts[key] || 0) + 1;
+    if (pieceStateByEventId[ev.event_id]?.selected) {
+      selectedCounts[key] = (selectedCounts[key] || 0) + 1;
+    }
+  }
+  const order = [
+    "wicket", "run_out", "milestone", "maiden_over",
+    "four", "six", "half_century", "century",
+    "player_entry", "runs", "extras", "ball_faced", "over_completed",
+  ];
+  const nice = {
+    wicket: "WICKET", run_out: "RUN OUT", milestone: "MILESTONE", maiden_over: "MAIDEN OVER",
+    four: "FOUR (4)", six: "SIX (6)", half_century: "50", century: "100",
+    player_entry: "ENTRY / SPELL START", runs: "1s / 2s / 3s", extras: "WIDES / EXTRAS",
+    ball_faced: "DOT BALLS", over_completed: "OVER END",
+  };
+  const keys = order.filter((k) => counts[k] > 0).concat(Object.keys(counts).filter((k) => !order.includes(k)));
+  wrap.innerHTML = keys
+    .map((k) => {
+      const sel = selectedCounts[k] || 0;
+      const tot = counts[k];
+      const checked = sel === tot;
+      return `<label class="ev-type-pill ${sel > 0 ? "active" : ""}">
+        <input type="checkbox" class="ev-type-pill-chk" data-ev-type="${k}" ${checked ? "checked" : ""} />
+        ${nice[k] || k.toUpperCase()} (${sel}/${tot})
+      </label>`;
+    })
+    .join("");
+
+  wrap.querySelectorAll(".ev-type-pill-chk").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const t = chk.dataset.evType;
+      for (const ev of currentJob.events || []) {
+        if (ev.event_type === t && pieceStateByEventId[ev.event_id]) {
+          pieceStateByEventId[ev.event_id].selected = chk.checked;
+        }
+      }
+      renderEventTypePills(currentJob);
+      renderEvents(currentJob);
+    });
+  });
+}
 
 function startTrackingJob(jobId) {
   if (currentJobId !== jobId) {
@@ -477,10 +565,13 @@ function renderJob(job) {
   }
 
   const regenBtn = document.getElementById("regenBtn");
+  const combineSelBtn = document.getElementById("combineSelectedBtn");
   if (["awaiting_review", "completed"].includes(job.stage) && (job.events || []).length > 0) {
     regenBtn.classList.remove("hidden");
+    combineSelBtn.classList.remove("hidden");
   } else {
     regenBtn.classList.add("hidden");
+    combineSelBtn.classList.add("hidden");
   }
 
   if (job.error) showError(job.error);
@@ -514,6 +605,7 @@ function renderJob(job) {
 
   initEventPieceState(job);
   populateFilters(job);
+  renderEventTypePills(job);
   renderEvents(job);
   renderHighlights(job);
 }
@@ -622,6 +714,7 @@ function renderEvents(job) {
     chk.addEventListener("change", () => {
       const eid = chk.dataset.eventId;
       if (pieceStateByEventId[eid]) pieceStateByEventId[eid].selected = chk.checked;
+      renderEventTypePills(currentJob);
       updateSelectionSummary();
     });
   });
