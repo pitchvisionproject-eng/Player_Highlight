@@ -13,6 +13,7 @@ import numpy as np
 
 from app.config import AppConfig
 from app.models import BoundingBox, HighlightCategory, ScoreboardReading, VideoMetadata
+from app.scoreboard.cache import VideoOCRCache, _roi_key, _serialize_tokens
 from app.scoreboard.detector import DynamicScoreboardDetector
 from app.scoreboard.ocr_engine import EasyOCREngine, IncrementalOCRSession, OCREngine, RapidOCREngine, create_ocr_engine
 from app.scoreboard.parser import ScoreboardParser, is_player_name_on_scoreboard, match_player_name, parse_dismissal_subtype
@@ -50,7 +51,16 @@ def _run_segment_in_process(
     roi = BoundingBox.model_validate(roi_dict) if roi_dict else None
     seg = SegmentSpec(seg_index, start_sec, end_sec, process_end_sec)
     analyzer = ParallelSegmentAnalyzer(_WORKER_OCR_ENGINE, cfg)
-    res = analyzer._process_segment_with_retry(video, seg, roi, cancel_event=None)
+    ocr_cache = VideoOCRCache.for_video(video)
+    new_cache: list[tuple[str, str, list[list]]] = []
+    res = analyzer._process_segment_with_retry(
+        video,
+        seg,
+        roi,
+        cancel_event=None,
+        ocr_cache=ocr_cache,
+        cache_collector=new_cache,
+    )
     return {
         "segment_index": res.segment_index,
         "readings": [r.model_dump() for r in res.readings],
@@ -58,6 +68,7 @@ def _run_segment_in_process(
         "ocr_calls_executed": res.ocr_calls_executed,
         "ocr_calls_skipped": res.ocr_calls_skipped,
         "latest_roi": res.latest_roi.model_dump() if res.latest_roi else None,
+        "new_cache_entries": new_cache,
     }
 
 
@@ -351,6 +362,7 @@ class ParallelSegmentAnalyzer:
 
         detector = DynamicScoreboardDetector(self.ocr_engine, self.config.scoreboard)
         ocr_session = IncrementalOCRSession(self.ocr_engine)
+        ocr_cache = VideoOCRCache.for_video(video)
         last_sig: Optional[np.ndarray] = None
         last_reading: Optional[ScoreboardReading] = None
         hit_times: list[float] = []
@@ -359,6 +371,7 @@ class ParallelSegmentAnalyzer:
         prev_t = 0.0
         frames_checked = 0
         ocr_calls = 0
+        cache_hits = 0
 
         dur = max(0.1, float(video.duration_sec))
         stride = max(5.0, float(stride_sec))
@@ -370,50 +383,62 @@ class ParallelSegmentAnalyzer:
             while t < dur:
                 if cancel_event and cancel_event.is_set():
                     break
-                cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    break
-                frames_checked += 1
                 step += 1
 
                 if progress_cb and (step == 1 or step % 3 == 0):
                     pct = max(0.01, min(0.45, (step / total_steps) * 0.45))
+                    tag = f" ({cache_hits} cached)" if cache_hits > 0 else ""
                     progress_cb(
                         pct,
-                        f"Fast coarse scan ({int(t // 60)}m/{int(dur // 60)}m, step {step}/{total_steps}) locating {target_player_name}...",
+                        f"Fast coarse scan ({int(t // 60)}m/{int(dur // 60)}m, step {step}/{total_steps}){tag} locating {target_player_name}...",
                     )
 
-                crop = detector.crop_roi(frame, initial_roi)
-                if not detector.is_roi_visually_present(crop):
-                    last_sig = None
-                    ocr_session.reset()
-                    prev_t = t
-                    t += stride
-                    continue
+                cached_tokens = ocr_cache.get_tokens(initial_roi, t, tol_sec=0.35) if initial_roi is not None else None
+                if cached_tokens is not None:
+                    frames_checked += 1
+                    cache_hits += 1
+                    reading = self.parser.parse(cached_tokens, round(t, 3), 0, initial_roi)
+                    last_reading = reading
+                else:
+                    cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        break
+                    frames_checked += 1
 
-                sig = _roi_signature(crop)
-                if last_sig is not None and last_reading is not None:
-                    if _roi_changed_score(sig, last_sig) < self.config.sampling.roi_diff_threshold:
-                        reading = last_reading
+                    crop = detector.crop_roi(frame, initial_roi)
+                    if not detector.is_roi_visually_present(crop):
+                        ocr_cache.put_tokens(initial_roi, t, [])
+                        last_sig = None
+                        ocr_session.reset()
+                        prev_t = t
+                        t += stride
+                        continue
+
+                    sig = _roi_signature(crop)
+                    if last_sig is not None and last_reading is not None:
+                        if _roi_changed_score(sig, last_sig) < self.config.sampling.roi_diff_threshold:
+                            reading = last_reading
+                        else:
+                            if isinstance(self.ocr_engine, RapidOCREngine):
+                                tokens = self.ocr_engine.read_tokens(crop, allow_invert=False)
+                            else:
+                                tokens = ocr_session.read(crop)
+                            ocr_calls += 1
+                            ocr_cache.put_tokens(initial_roi, t, tokens)
+                            reading = self.parser.parse(tokens, round(t, 3), 0, initial_roi)
+                            last_sig = sig
+                            last_reading = reading
                     else:
                         if isinstance(self.ocr_engine, RapidOCREngine):
                             tokens = self.ocr_engine.read_tokens(crop, allow_invert=False)
                         else:
                             tokens = ocr_session.read(crop)
                         ocr_calls += 1
+                        ocr_cache.put_tokens(initial_roi, t, tokens)
                         reading = self.parser.parse(tokens, round(t, 3), 0, initial_roi)
                         last_sig = sig
                         last_reading = reading
-                else:
-                    if isinstance(self.ocr_engine, RapidOCREngine):
-                        tokens = self.ocr_engine.read_tokens(crop, allow_invert=False)
-                    else:
-                        tokens = ocr_session.read(crop)
-                    ocr_calls += 1
-                    reading = self.parser.parse(tokens, round(t, 3), 0, initial_roi)
-                    last_sig = sig
-                    last_reading = reading
 
                 if reading.scoreboard_visible:
                     if prev_wkts is not None and reading.team_wickets is not None and reading.team_wickets > prev_wkts:
@@ -437,6 +462,7 @@ class ParallelSegmentAnalyzer:
                 t += stride
         finally:
             cap.release()
+            ocr_cache.save()
 
         if target_role == HighlightCategory.BATTER:
             # Never seen on coarse stride -> check wicket-gap windows in case of a very brief innings (golden duck!)
@@ -552,6 +578,7 @@ class ParallelSegmentAnalyzer:
             video_dict = video.model_dump()
             roi_dict = initial_roi.model_dump() if initial_roi else None
             cfg_dict = self.config.model_dump()
+            parent_cache = VideoOCRCache.for_video(video)
             try:
                 pool = ProcessPoolExecutor(max_workers=eff_workers)
                 try:
@@ -575,6 +602,8 @@ class ParallelSegmentAnalyzer:
                                 f.cancel()
                             break
                         payload = fut.result()
+                        if payload.get("new_cache_entries"):
+                            parent_cache.merge_raw(payload["new_cache_entries"])
                         res = SegmentResult(
                             segment_index=payload["segment_index"],
                             readings=[ScoreboardReading.model_validate(r) for r in payload["readings"]],
@@ -588,10 +617,12 @@ class ParallelSegmentAnalyzer:
                             on_segment_done(res)
                 finally:
                     pool.shutdown(wait=not (cancel_event and cancel_event.is_set()), cancel_futures=bool(cancel_event and cancel_event.is_set()))
+                    parent_cache.save()
                 return results, f"process_pool({eff_workers}x{torch_threads}t)"
             except Exception:
                 results.clear()
 
+        parent_cache = VideoOCRCache.for_video(video)
         pool = ThreadPoolExecutor(max_workers=eff_workers)
         try:
             futures = {
@@ -602,6 +633,7 @@ class ParallelSegmentAnalyzer:
                     initial_roi,
                     cancel_event,
                     on_inner_progress,
+                    parent_cache,
                 ): seg
                 for seg in batch
             }
@@ -620,6 +652,7 @@ class ParallelSegmentAnalyzer:
                 pool.shutdown(wait=False, cancel_futures=True)
             else:
                 pool.shutdown(wait=True)
+            parent_cache.save()
         return results, f"thread_pool({eff_workers})"
 
     def analyze_video(
@@ -722,13 +755,23 @@ class ParallelSegmentAnalyzer:
         initial_roi: Optional[BoundingBox],
         cancel_event: Optional[threading.Event],
         inner_progress_cb: Optional[Callable[[int, float], None]] = None,
+        ocr_cache: Optional[VideoOCRCache] = None,
+        cache_collector: Optional[list[tuple[str, str, list[list]]]] = None,
     ) -> SegmentResult:
         attempts = 0
         max_attempts = 1 + self.config.workers.max_retries
         last_err: Optional[Exception] = None
         while attempts < max_attempts:
             try:
-                return self._process_segment(video, seg, initial_roi, cancel_event, inner_progress_cb)
+                return self._process_segment(
+                    video,
+                    seg,
+                    initial_roi,
+                    cancel_event,
+                    inner_progress_cb,
+                    ocr_cache=ocr_cache,
+                    cache_collector=cache_collector,
+                )
             except Exception as exc:
                 last_err = exc
                 attempts += 1
@@ -741,6 +784,8 @@ class ParallelSegmentAnalyzer:
         initial_roi: Optional[BoundingBox],
         cancel_event: Optional[threading.Event],
         inner_progress_cb: Optional[Callable[[int, float], None]] = None,
+        ocr_cache: Optional[VideoOCRCache] = None,
+        cache_collector: Optional[list[tuple[str, str, list[list]]]] = None,
     ) -> SegmentResult:
         return self._process_segment_opencv(
             video=video,
@@ -748,6 +793,8 @@ class ParallelSegmentAnalyzer:
             initial_roi=initial_roi,
             cancel_event=cancel_event,
             inner_progress_cb=inner_progress_cb,
+            ocr_cache=ocr_cache,
+            cache_collector=cache_collector,
         )
 
     def analyze_video_until_dismissal(
@@ -827,6 +874,7 @@ class ParallelSegmentAnalyzer:
                 )
                 progress_cb(overall, f"Scanning chunk {seg_idx + 1}/{total} — {status_tag}")
 
+            single_cache = VideoOCRCache.for_video(video)
             for seg in segments:
                 if (cancel_event and cancel_event.is_set()) or stop_event.is_set():
                     break
@@ -838,7 +886,9 @@ class ParallelSegmentAnalyzer:
                     inner_progress_cb=on_inner_progress,
                     stop_event=stop_event,
                     on_reading_cb=on_reading,
+                    ocr_cache=single_cache,
                 )
+                single_cache.save()
                 all_readings.extend(res.readings)
                 frames_sampled += res.frames_sampled
                 ocr_executed += res.ocr_calls_executed
@@ -939,6 +989,8 @@ class ParallelSegmentAnalyzer:
         inner_progress_cb: Optional[Callable[[int, float], None]] = None,
         stop_event: Optional[threading.Event] = None,
         on_reading_cb: Optional[Callable[[ScoreboardReading], None]] = None,
+        ocr_cache: Optional[VideoOCRCache] = None,
+        cache_collector: Optional[list[tuple[str, str, list[list]]]] = None,
     ) -> SegmentResult:
         cap = cv2.VideoCapture(video.file_path)
         if not cap.isOpened():
@@ -1094,8 +1146,17 @@ class ParallelSegmentAnalyzer:
                         )
                     )
                 else:
-                    tokens = ocr_session.read(crop)
-                    ocr_executed += 1
+                    cached_tokens = ocr_cache.get_tokens(active_roi, actual_ts, tol_sec=0.35) if ocr_cache is not None else None
+                    if cached_tokens is not None:
+                        tokens = cached_tokens
+                        ocr_skipped += 1
+                    else:
+                        tokens = ocr_session.read(crop)
+                        ocr_executed += 1
+                        if ocr_cache is not None:
+                            ocr_cache.put_tokens(active_roi, actual_ts, tokens)
+                        if cache_collector is not None and active_roi is not None:
+                            cache_collector.append((_roi_key(active_roi), f"{round(float(actual_ts), 2):.2f}", _serialize_tokens(tokens)))
                     reading = self.parser.parse(tokens, round(actual_ts, 3), current_frame_idx - 1, active_roi)
                     # Only trigger burst mode if parsed scoreboard stats actually changed
                     if last_reading is not None and _reading_stats_fingerprint(reading) == _reading_stats_fingerprint(last_reading):

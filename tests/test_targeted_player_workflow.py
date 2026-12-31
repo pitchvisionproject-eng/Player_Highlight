@@ -723,3 +723,37 @@ def test_glued_bowler_integer_overs_and_club_crest_ocr_rejection() -> None:
     assert len(wkts) == 1
     assert wkts[0].scoreboard_change_ts == 18490.0
     assert wkts[0].over_number == 58
+
+
+def test_persistent_ocr_cache_roundtrip_and_low_ram_worker_default(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from app.models import BoundingBox, VideoMetadata
+    from app.scoreboard.cache import VideoOCRCache
+    from app.scoreboard.ocr_engine import OCRToken
+    from app.video.probe import compute_optimal_workers
+
+    vid = tmp_path / "sample.mp4"
+    vid.write_bytes(b"fakevideo" * 200)
+    meta = VideoMetadata(
+        file_path=str(vid), filename="sample.mp4", duration_sec=120.0,
+        fps=30.0, width=1280, height=720, file_size_bytes=vid.stat().st_size,
+    )
+    roi = BoundingBox(x=0, y=615, width=1280, height=105, frame_width=1280, frame_height=720)
+    sample_tokens = [OCRToken(text="161/9", confidence=0.98, x1=10, y1=10, x2=100, y2=40)]
+
+    cache = VideoOCRCache.for_video(meta, cache_dir=tmp_path / "cache")
+    assert cache.get_tokens(roi, 12.0) is None
+    cache.put_tokens(roi, 12.0, sample_tokens)
+    cache.save()
+
+    reloaded = VideoOCRCache.for_video(meta, cache_dir=tmp_path / "cache")
+    hit = reloaded.get_tokens(roi, 12.2, tol_sec=0.35)
+    assert hit is not None and len(hit) == 1 and hit[0].text == "161/9"
+    assert reloaded.get_tokens(roi, 13.0, tol_sec=0.35) is None
+
+    # Low free RAM (< 6 GB) MUST default to 1 analysis worker to avoid CPU/disk thrashing
+    monkeypatch.setattr(
+        "app.video.probe.psutil.virtual_memory",
+        lambda: SimpleNamespace(available=int(3.3 * (1024 ** 3)), percent=80.0),
+    )
+    assert compute_optimal_workers(0, task_kind="analysis") == 1

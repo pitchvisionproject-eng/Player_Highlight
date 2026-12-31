@@ -160,11 +160,14 @@ def compute_optimal_workers(requested: int, max_ram_percent: float = 92.0, task_
         return 1
 
     if task_kind == "analysis":
-        # Each CPU EasyOCR worker process uses ~0.75 GB RAM; leave ~1.5 GB headroom for OS + FFmpeg.
-        # On a 12-CPU / 16-GB machine with GPU=False, 2-4 processes x (3-6 torch threads) avoids thrashing.
-        usable_gb = max(0.0, avail_gb - 1.5)
-        ram_cap = max(1, int(usable_gb // 0.75)) if usable_gb >= 0.75 else (2 if avail_gb >= 2.2 else 1)
-        cpu_cap = max(1, min(cpu_count // 3 if cpu_count >= 6 else max(1, cpu_count // 2), 4))
+        # On CPU-only / low-free-RAM machines (< 6 GB free), 1 OCR worker is significantly faster
+        # than 2-3 competing workers (avoids RAM paging & H.264 disk seek thrashing on multi-GB videos).
+        # Measured on 12-CPU / 16-GB CPU host: 1w=72.7m vs 2w=172.3m vs 3w=159.4m for identical 44-seg scan.
+        if avail_gb < 6.0:
+            return 1
+        usable_gb = max(0.0, avail_gb - 2.0)
+        ram_cap = max(1, int(usable_gb // 2.5))
+        cpu_cap = max(1, min(cpu_count // 4 if cpu_count >= 8 else 1, 3))
         return max(1, min(ram_cap, cpu_cap))
     # FFmpeg clipping workers are lightweight I/O + subprocess bound
     ram_cap = max(1, int(avail_gb // 0.45))
